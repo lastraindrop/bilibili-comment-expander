@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         B站评论一键展开 (Bilibili Comment Expander)
 // @namespace    http://tampermonkey.net/
-// @version      2.0.0
-// @description  自动展开B站视频/番剧/动态页面的楼中楼回复（随滚动就近展开、限速防风控、失败自动重试）；支持油猴菜单开关
+// @version      2.2.0
+// @description  就近展开 B 站楼中楼，搜索已读评论、查找作者并保存本地记录
 // @author       Sisyphus
 // @license      MIT
 // 注意：B 站会把页面重定向到带语言前缀的路径（如 /zh-Hans/video/...），两种形态都要匹配
@@ -21,6 +21,8 @@
 // @grant        GM_unregisterMenuCommand
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_listValues
+// @grant        GM_deleteValue
 // @grant        GM_setClipboard
 // @noframes
 // @run-at       document-idle
@@ -30,7 +32,7 @@
   'use strict';
 
   const TAG = '[B站评论展开]';
-  const VERSION = '2.0.0';
+  const VERSION = '2.2.0';
 
   // ============================================================
   // 配置
@@ -42,32 +44,69 @@
     pollInterval: 1500, // 空闲轮询（单次扫描 <1ms）
     settleCheck: 150, // 有请求在途时的高频复查间隔
 
-    triggerGap: 300, // 两次「点击查看」的最小间隔（限速，降低风控概率）
-    maxInFlight: 2, // 同时在途的楼中楼请求上限
-    viewportMargin: 2000, // 视口上下多少像素内的楼层就近展开（约两屏，随滚动逐步展开）
     catchUpGap: 600, // 「已滚过但被限速队列落下」的楼层的补展开间隔
+    catchUpBudget: 30, // 每个评论上下文最多主动补展开多少次
     settleDelay: 200, // 触发后至少等多久再判定结果
     settleTimeout: 8000, // 请求在途多久后不再主动等待（释放并发名额；之后仍可被识别为已加载）
     maxAttempts: 3, // 单个楼层最多尝试次数
     retryBackoff: [2000, 6000], // 失败后的退避间隔（第 1、2 次重试前）
 
-    allPages: { maxPagesPerThread: 10, pageGap: 300, maxAttempts: 3 }, // 实验功能：全部页
     scrollMaxTries: 3, // 自动滚动：每个页面最多尝试次数
     scrollWindow: 10000, // 自动滚动：仅在进入页面后的这段时间内尝试
   };
 
+  const PRESETS = {
+    balanced: { triggerGap: 500, maxInFlight: 1 },
+    economy: { triggerGap: 1000, maxInFlight: 1 },
+  };
+  const DEFAULT_OPTIONS = {
+    version: 1, preset: 'balanced', triggerGap: 500, maxInFlight: 1,
+    viewportMargin: 1, catchUp: true, maxPages: 10, pageBudget: 120,
+  };
+  const OPTION_RANGES = {
+    triggerGap: [300, 2000], maxInFlight: [1, 2], viewportMargin: [0, 2],
+    maxPages: [1, 10], pageBudget: [1, 300],
+  };
+  const newStats = () => ({
+    triggered: 0, retried: 0, expanded: 0, failed: 0, catchUp: 0,
+    pagesMerged: 0, pagesFailed: 0, dispatched: 0, partial: 0,
+  });
   const state = {
-    enabled: load('BCE_ENABLED', true),
-    loadAllPages: load('BCE_ALL_PAGES', false),
-    autoScroll: load('BCE_AUTOSCROLL', false), // 默认关闭：不干扰看视频
+    enabled: loadBoolean('BCE_ENABLED', true),
+    loadAllPages: loadBoolean('BCE_ALL_PAGES', false),
+    autoScroll: loadBoolean('BCE_AUTOSCROLL', false),
+    options: validateOptions(load('BCE_OPTIONS', null)),
+    paused: false,
     debug: false,
     startedAt: Date.now(),
     rawUrl: location.href, // 用于区分「真正的切页」与「站点自己改写 URL」
     pageKey: '', // 在 init 里初始化
     rewrites: 0, // 页面内 URL 被站点改写的次数（如追加 ?vd_source=）
-    stats: { triggered: 0, retried: 0, expanded: 0, failed: 0, catchUp: 0, pagesMerged: 0, pagesFailed: 0, noLogin: false },
+    stats: newStats(),
+    previousStats: newStats(),
     errors: [], // 最近若干条脚本内部错误（用于诊断报告）
   };
+
+  function loadBoolean(key, fallback) {
+    const value = load(key, fallback);
+    return typeof value === 'boolean' ? value : fallback;
+  }
+
+  function validateOptions(saved) {
+    const options = { ...DEFAULT_OPTIONS };
+    if (!saved || saved.version !== options.version) return options;
+    if (typeof saved.preset === 'string' && (saved.preset === 'custom' || Object.hasOwn(PRESETS, saved.preset))) {
+      options.preset = saved.preset;
+    }
+    for (const [key, [min, max]] of Object.entries(OPTION_RANGES)) {
+      const value = saved[key];
+      if (Number.isFinite(value) && (key === 'viewportMargin' || Number.isInteger(value)) && value >= min && value <= max) {
+        options[key] = value;
+      }
+    }
+    if (typeof saved.catchUp === 'boolean') options.catchUp = saved.catchUp;
+    return Object.assign(options, PRESETS[options.preset]);
+  }
 
   function load(key, fallback) {
     try {
@@ -81,7 +120,7 @@
     try {
       if (typeof GM_setValue === 'function') GM_setValue(key, value);
     } catch (e) {
-      /* 忽略 */
+      recordError('保存设置', e);
     }
   }
   function log(...args) {
@@ -89,7 +128,8 @@
   }
   function recordError(scope, err) {
     try {
-      state.errors.push({ t: new Date().toISOString(), scope, message: String(err && err.message ? err.message : err).slice(0, 200) });
+      const kind = err && err.name;
+      state.errors.push({ t: new Date().toISOString(), scope, kind: ['Error', 'TypeError', 'RangeError', 'SecurityError'].includes(kind) ? kind : 'UnknownError' });
       if (state.errors.length > 20) state.errors.shift();
     } catch (e) {
       /* 忽略 */
@@ -99,11 +139,17 @@
 
   // ============================================================
   // 楼层状态
-  // 以「楼层元素」为 key：切页/切排序时元素重建，状态随之失效，无需手动重置
+  // 楼层元素与评论标识一起决定状态是否仍可复用。
   // ============================================================
-  const rstates = new WeakMap(); // replies-renderer → { status, attempts, notBefore, since, before, pages }
+  let rstates = new WeakMap();
+  let seen = new WeakSet();
   const inflight = new Set();
+  let pagingRequest = null;
+  let autoPagesEpoch = 0;
+  let activityEpoch = 0;
+  let contentEpoch = 0;
   let lastTriggerAt = -1e9;
+  const activeHosts = new Map();
   const now = () => performance.now();
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -132,390 +178,476 @@
     return (tb.shadowRoot && tb.shadowRoot.querySelector('button')) || tb;
   }
 
-  // 楼层相对「预展开范围」的位置：
-  //   in = 视口及其上下 viewportMargin 内（就近展开）；above = 已被滚过（在范围上方）；
-  //   below = 尚未到达；hidden = 不可见（如未打开的弹层）
-  function zoneOf(el) {
-    const rect = el.getBoundingClientRect();
-    if (rect.width === 0 && rect.height === 0) return 'hidden';
-    const m = CONFIG.viewportMargin;
-    if (rect.bottom < -m) return 'above';
-    if (rect.top > window.innerHeight + m) return 'below';
-    return 'in';
+  const composedParent = (el) => el.assignedSlot || el.parentElement || el.getRootNode().host;
+
+  function clippingBounds(parent, cache) {
+    if (!parent || parent === document.body || parent === document.documentElement) {
+      return { top: 0, bottom: window.innerHeight };
+    }
+    if (cache.has(parent)) return cache.get(parent);
+    let bounds = clippingBounds(composedParent(parent), cache);
+    if (/^(auto|scroll|hidden|clip|overlay)$/.test(window.getComputedStyle(parent).overflowY)) {
+      const rect = parent.getBoundingClientRect();
+      bounds = { top: Math.max(bounds.top, rect.top), bottom: Math.min(bounds.bottom, rect.bottom) };
+    }
+    cache.set(parent, bounds);
+    return bounds;
   }
 
-  // 曾进入过预展开范围的楼层 = 用户确实滚到过它附近（用拖动滚动条直接跳过的不算）
-  const seen = new WeakSet();
+  function positionOf(el, cache, allowEmpty = false) {
+    const rect = el.getBoundingClientRect();
+    if (!rect.width || (!allowEmpty && !rect.height)) return { zone: 'hidden', distance: Infinity };
+    const visibility = window.getComputedStyle(el).visibility;
+    if (visibility === 'hidden' || visibility === 'collapse') return { zone: 'hidden', distance: Infinity };
+    const { top, bottom } = clippingBounds(composedParent(el), cache);
+    if (bottom <= top) return { zone: 'hidden', distance: Infinity };
+    const distance = Math.max(top - rect.bottom, rect.top - bottom, 0);
+    const margin = (bottom - top) * state.options.viewportMargin;
+    const zone = rect.bottom > top && rect.top < bottom ? 'visible' : margin > 0 && distance <= margin ? 'near' : 'far';
+    return { zone, distance };
+  }
+
+  const isNear = (zone) => zone === 'visible' || zone === 'near';
+  const isActive = () => state.enabled && !state.paused && !document.hidden;
+  const activeCount = () => inflight.size + Number(pagingRequest !== null);
+  const budgetLeft = () => state.options.pageBudget - state.stats.dispatched;
+  const rowKey = (r) => JSON.stringify([r.oid, r.type, r.root].map((value) => (
+    ['string', 'number', 'bigint'].includes(typeof value) ? String(value) : null
+  )));
+  const replyList = (r) => Array.isArray(r.list) ? r.list : [];
+  const replyId = (item) => {
+    const id = item && (item.rpid_str ?? item.rpid);
+    if (typeof id === 'string' && id) return id;
+    if (typeof id === 'bigint' || Number.isSafeInteger(id)) return String(id);
+    return null;
+  };
+
+  function newRowState(r) {
+    const st = { key: rowKey(r), status: 'idle', attempts: 0, notBefore: 0, pages: null, revision: 0 };
+    rstates.set(r, st);
+    return st;
+  }
+
+  function rowState(r) {
+    const st = rstates.get(r);
+    if (st && st.key === rowKey(r)) return st;
+    if (st) {
+      rstates.delete(r);
+      seen.delete(r);
+      inflight.delete(r);
+    }
+    return null;
+  }
 
   // ============================================================
   // 展开（首包）
   // ============================================================
-  function triggerViewMore(r) {
-    if (typeof r.handleViewMore === 'function') {
-      try {
-        r.handleViewMore.call(r, { stopPropagation() {} });
-        return true;
-      } catch (e) {
-        recordError('展开', e);
-        log('handleViewMore 异常，回退点击', e);
-      }
-    }
-    const btn = viewMoreButton(r);
-    if (btn) {
-      btn.click();
-      return true;
-    }
-    return false;
+  function dispatchWait(t, gap = state.options.triggerGap) {
+    if (!isActive() || budgetLeft() <= 0) return Infinity;
+    if (activeCount() >= state.options.maxInFlight) return CONFIG.settleCheck;
+    return Math.max(0, lastTriggerAt + gap - t);
   }
 
-  // 该楼层此刻能否触发、用什么方式：
-  //   'button' = 点「点击查看」；'refetch' = 上次失败后按钮已被换成分页器，直接重取；
-  //   'loaded' = 其实已经加载（慢请求迟到了）；null = 不需要或无法处理
-  function eligibility(r, st) {
-    if (viewMoreButton(r)) return 'button';
-    const retry = !!st && st.attempts > 0;
-    if (!retry) return null; // 首次：只认「点击查看」按钮
-    if ((r.list || []).length > st.before) return 'loaded';
-    return typeof r.getList === 'function' ? 'refetch' : null;
+  function recordDispatch(t) {
+    lastTriggerAt = t;
+    state.stats.dispatched++;
   }
 
-  function fire(r, st, useButton, t) {
-    const s = st || { status: 'idle', attempts: 0, notBefore: 0, pages: null };
+  const loginOf = (r) => r.user ? 'available' : r.user === null || r.user === false ? 'unavailable' : 'unknown';
+
+  function changedReplies(r, before) {
+    return replyList(r).some((item, index) => {
+      const id = replyId(item);
+      return id !== null && id !== before[index];
+    });
+  }
+
+  function loadedFirstPage(r, st) {
+    return st.before && !r.showSpinner && (!Number(r.currentPage) || Number(r.currentPage) === 1)
+      && !viewMoreButton(r) && changedReplies(r, st.before);
+  }
+
+  function fire(r, st, btn, t) {
+    const s = st || newRowState(r);
     s.status = 'pending';
     s.since = t;
-    s.before = (r.list || []).length;
-    rstates.set(r, s);
+    s.activity = activityEpoch;
+    s.before = replyList(r).map(replyId);
+    s.sawSpinner = false;
+    s.error = false;
+    const revision = ++s.revision;
     inflight.add(r);
-    lastTriggerAt = t;
-    if (s.attempts > 0) state.stats.retried++;
+    recordDispatch(t);
+    if (s.attempts++) state.stats.retried++;
     else state.stats.triggered++;
-    if (useButton) triggerViewMore(r);
-    else r.getList(); // 上次请求失败后按钮已被换成分页器：直接重取当前页
-    log(s.attempts > 0 ? `重试楼层（第 ${s.attempts + 1} 次）` : '展开楼中楼', r.root);
-  }
-
-  function markNoLogin() {
-    if (!state.stats.noLogin) {
-      state.stats.noLogin = true;
-      console.info(TAG, '未登录：B 站限制未登录用户展开楼中楼，脚本已跳过');
-    }
-  }
-
-  function scan() {
-    if (!state.enabled) return;
-    const t = now();
-    const hosts = [...getHosts()];
-    // 第一遍：只做「进入过预展开范围」的标记。与触发逻辑解耦，避免被限速提前 return 影响
-    for (const host of hosts) {
-      observeHost(host);
-      for (const r of replyRenderers(host)) {
-        if (zoneOf(r) === 'in') seen.add(r);
+    try {
+      // 走原生控件；按钮已换成分页器时才重取首包。
+      const result = btn ? btn.click() : r.getList();
+      if (result && typeof result.then === 'function') {
+        Promise.resolve(result).catch((e) => {
+          if (rstates.get(r) !== s || s.revision !== revision || s.status !== 'pending') return;
+          s.error = true;
+          recordError('展开首包', e);
+          scheduleScan(0);
+        });
       }
+    } catch (e) {
+      s.error = true;
+      recordError('展开首包', e);
     }
-    // 第二遍：处理触发/结算
-    for (const host of hosts) {
-      for (const r of replyRenderers(host)) {
-        const st = rstates.get(r);
-        if (st && st.status === 'pending') {
-          settle(r, st, t);
-          continue;
-        }
-        if (st && (st.status === 'done' || st.status === 'failed')) continue;
-        if (st && t < st.notBefore) {
-          scheduleScan(st.notBefore - t);
-          continue;
-        }
-        if (zoneOf(r) !== 'in') continue;
-        if (r.showSpinner === true) continue;
-
-        const how = eligibility(r, st);
-        if (!how) continue;
-        if (how === 'loaded') {
-          st.status = 'done';
-          state.stats.expanded++;
-          continue;
-        }
-        // 未登录：B 站自身的 handleViewMore 不会发请求，跳过且不计失败
-        if (!r.user) {
-          markNoLogin();
-          continue;
-        }
-
-        if (t - lastTriggerAt < CONFIG.triggerGap || inflight.size >= CONFIG.maxInFlight) {
-          scheduleScan(Math.max(CONFIG.triggerGap - (t - lastTriggerAt), CONFIG.settleCheck));
-          return; // 限速：范围内的楼层优先，其余留给下一次扫描
-        }
-        fire(r, st, how === 'button', t);
-      }
-    }
-    if (inflight.size) {
-      scheduleScan(CONFIG.settleCheck);
-      return;
-    }
-    catchUp(t); // 范围内都已处理且无在途请求：补展开「滚过但被限速队列落下」的楼层
+    s.sawSpinner = r.showSpinner === true;
+    scheduleScan(CONFIG.settleCheck);
   }
 
-  // 快速滚动时限速队列（约 3 个/秒）可能跟不上，楼层会在展开前被滚出范围。
-  // 这些楼层用户确实滚到过（任方向），空闲时以较慢节奏补上；
-  // 用拖动滚动条/End 键直接跳过的楼层不在其列（等滚到附近再展开）。
-  function catchUp(t) {
-    if (t - lastTriggerAt < CONFIG.catchUpGap) {
-      scheduleScan(CONFIG.catchUpGap - (t - lastTriggerAt));
-      return;
-    }
-    for (const host of getHosts()) {
-      for (const r of replyRenderers(host)) {
-        const zone = zoneOf(r);
-        if (!seen.has(r) || zone === 'in' || zone === 'hidden') continue;
-        const st = rstates.get(r);
-        if (st && st.status !== 'idle') continue; // 未触发过的楼层没有状态对象；pending/done/failed 不在此处理
-        if (st && t < st.notBefore) {
-          scheduleScan(st.notBefore - t);
-          continue;
-        }
-        if (r.showSpinner === true) continue;
-        const how = eligibility(r, st);
-        if (!how || !r.user) continue;
-        fire(r, st, how === 'button', t);
-        state.stats.catchUp++;
-        log('补展开（已滚过的楼层）', r.root);
-        scheduleScan(CONFIG.catchUpGap);
-        return;
-      }
-    }
+  function completeFirstPage(st) {
+    if (st.status === 'failed') state.stats.failed--;
+    st.status = 'done';
+    state.stats.expanded++;
   }
 
-  // 判定一次触发的结果：列表变长 = 成功；请求结束但没变长 = 失败，退避重试
   function settle(r, st, t) {
-    if (!r.isConnected) {
-      inflight.delete(r); // 元素已随切页/切排序被移除
+    const elapsed = t - st.since;
+    if (st.status === 'manual') {
+      if (r.showSpinner) st.sawSpinner = true;
+      if ((!r.showSpinner && st.sawSpinner) || elapsed >= CONFIG.settleTimeout) inflight.delete(r);
       return;
     }
-    if ((r.list || []).length > st.before) {
+    if (loadedFirstPage(r, st)) {
       inflight.delete(r);
-      st.status = 'done';
-      state.stats.expanded++;
-      log('楼中楼已展开', r.root);
+      completeFirstPage(st);
       return;
     }
-    if (t - st.since < CONFIG.settleDelay) return;
-    if (r.showSpinner === true && t - st.since < CONFIG.settleTimeout) return; // 仍在加载
-
-    inflight.delete(r); // 请求已结束（失败），或等待超时（若之后才返回，重试前会识别出已加载）
-    st.attempts++;
+    if (r.showSpinner === true) st.sawSpinner = true;
+    const ended = !r.showSpinner && (st.sawSpinner || st.error) && elapsed >= CONFIG.settleDelay;
+    if (!ended && elapsed < CONFIG.settleTimeout) return;
+    inflight.delete(r);
+    if (st.activity !== activityEpoch) {
+      st.status = 'idle';
+      st.attempts--;
+      st.notBefore = t;
+      return;
+    }
     if (st.attempts >= CONFIG.maxAttempts) {
       st.status = 'failed';
       state.stats.failed++;
-      // 还原成干净的「点击查看」状态（否则会停在「分页器+预览」或「没有按钮」的半残状态）
-      if (typeof r.handleRevert === 'function' && (r.showPagination === true || r.showViewMore === false)) {
+      if (ended && isActive() && !viewMoreButton(r) && typeof r.handleRevert === 'function'
+        && (!Number(r.currentPage) || Number(r.currentPage) === 1) && !changedReplies(r, st.before)) {
         try {
           r.handleRevert();
+          st.before = null;
         } catch (e) {
           recordError('还原楼层', e);
         }
       }
-      log('多次失败，放弃该楼层', r.root);
       return;
     }
-    const wait = CONFIG.retryBackoff[Math.min(st.attempts - 1, CONFIG.retryBackoff.length - 1)];
     st.status = 'idle';
-    st.notBefore = t + wait;
-    scheduleScan(wait);
+    st.notBefore = t + CONFIG.retryBackoff[st.attempts - 1];
+    scheduleScan(st.notBefore - t);
+  }
+
+  function scan() {
+    syncLocation();
+    const t = now();
+    const hosts = new Set(getHosts());
+    const rows = [];
+    for (const host of hosts) {
+      observeHost(host);
+      const hostKey = host.getAttribute('data-params');
+      const contentChanged = activeHosts.has(host) && activeHosts.get(host) !== hostKey;
+      activeHosts.set(host, hostKey);
+      for (const r of replyRenderers(host)) {
+        if (observer) observeRoot(r.shadowRoot);
+        if (contentChanged) {
+          rstates.delete(r);
+          seen.delete(r);
+          inflight.delete(r);
+        }
+        rows.push(r);
+        rowState(r);
+      }
+    }
+    for (const host of activeHosts.keys()) {
+      if (!hosts.has(host)) activeHosts.delete(host);
+    }
+    const currentRows = new Set(rows);
+    // 结算与发现顺序、限速、暂停均无关。
+    for (const r of inflight) {
+      if (!r.isConnected || !currentRows.has(r)) {
+        inflight.delete(r);
+        rstates.delete(r);
+        continue;
+      }
+      settle(r, rstates.get(r), t);
+    }
+    if (inflight.size) scheduleScan(CONFIG.settleCheck);
+    const active = isActive();
+    const candidates = [];
+    const layout = new WeakMap();
+    for (const r of rows) {
+      const st = rstates.get(r);
+      if (st && (st.status === 'idle' || st.status === 'failed') && loadedFirstPage(r, st)) {
+        completeFirstPage(st);
+        continue;
+      }
+      if (!active || (st && st.status !== 'idle')) continue;
+      const btn = viewMoreButton(r);
+      if (!btn && !(st && st.before && typeof r.getList === 'function' && (!Number(r.currentPage) || Number(r.currentPage) === 1))) continue;
+      const position = positionOf(r, layout);
+      if (state.options.catchUp && isNear(position.zone)) seen.add(r);
+      if (r.showSpinner || loginOf(r) !== 'available') continue;
+      const catchUp = !isNear(position.zone);
+      if (catchUp && (!state.options.catchUp || !seen.has(r) || position.zone === 'hidden'
+        || state.stats.catchUp >= CONFIG.catchUpBudget)) continue;
+      if (st && t < st.notBefore) {
+        scheduleScan(st.notBefore - t);
+        continue;
+      }
+      candidates.push({ r, st, btn, catchUp, distance: position.distance });
+    }
+    candidates.sort((a, b) => Number(a.catchUp) - Number(b.catchUp) || a.distance - b.distance);
+    const next = candidates[0];
+    if (!next) return false;
+    if (next.catchUp && activeCount()) return false;
+    const dispatchedAt = now();
+    const wait = dispatchWait(dispatchedAt, next.catchUp ? Math.max(CONFIG.catchUpGap, state.options.triggerGap) : undefined);
+    if (wait > 0) {
+      scheduleScan(wait);
+      return !next.catchUp && Number.isFinite(wait);
+    }
+    fire(next.r, next.st, next.btn, dispatchedAt);
+    if (next.catchUp) state.stats.catchUp++;
+    return !next.catchUp;
   }
 
   /** 菜单用：重试本页所有失败的楼层 */
   function retryFailed() {
+    syncLocation();
     let n = 0;
     for (const host of getHosts()) {
       for (const r of replyRenderers(host)) {
-        const st = rstates.get(r);
+        const st = rowState(r);
         if (st && st.status === 'failed') {
           st.status = 'idle';
           st.attempts = 0;
           st.notBefore = 0;
+          state.stats.failed--;
           n++;
         }
-        if (st && st.pages === 'failed') {
-          st.pages = null; // 全部页：从头再试
+        if (st && st.pages?.status === 'failed') {
+          st.pages.status = 'idle';
+          st.pages.attempts = 0;
+          st.pages.retryAt = 0;
+          state.stats.pagesFailed--;
           n++;
         }
       }
     }
-    console.log(TAG, n ? `已重置 ${n} 个失败楼层，将自动重试` : '没有失败的楼层');
+    console.log(TAG, n ? `已重置 ${n} 个失败任务${isActive() ? '，符合条件时将重试' : '；当前已暂停'}` : '没有失败的任务');
     scheduleScan(0);
     return n;
   }
 
   // ============================================================
-  // 实验功能：加载楼中楼全部页并合并
-  // - 逐页串行，每页以「组件 list 被重新赋值」作为响应到达的依据（内容相同也能识别）
-  // - 任一页失败即停止：把组件恢复到上一个成功页的一致状态、保留原生分页器，稍后从断点续传
-  // - 最多合并前 allPages.maxPagesPerThread 页（限制请求量）
+  // 分页每次只派发一页，与首包共享请求名额。完整收集之前保留原生分页器。
   // ============================================================
-  // 等待某一页的响应：list 被重新赋值 = 到达；请求已结束但 list 没变 = 失败（快速失败，不必等满超时）
-  function waitPage(r, prevList) {
-    const deadline = now() + CONFIG.settleTimeout;
-    const minWait = now() + 300; // 至少观察一小会儿，避免请求尚未置位 spinner 就被误判
-    return new Promise((resolve) => {
-      let started = r.showSpinner === true;
-      (function check() {
-        if (!r.isConnected || !state.enabled || !state.loadAllPages) return resolve(false);
-        if (r.showSpinner === true) started = true;
-        if (r.list !== prevList && r.showSpinner !== true) return resolve(true);
-        if (started && r.showSpinner !== true) return resolve(false);
-        if (now() > deadline) return resolve(false);
-        setTimeout(check, now() < minWait ? 100 : 150);
-      })();
-    });
+  function absorbPage(progress, list, page) {
+    if (!list.length || list.some((item) => replyId(item) === null)) return false;
+    for (const item of list) {
+      const id = replyId(item);
+      if (!progress.items.has(id)) progress.items.set(id, item);
+    }
+    progress.lastPage = page;
+    progress.lastList = list;
+    progress.attempts = 0;
+    return true;
   }
 
-  async function loadAllPages(r, st) {
-    const maxPage = Math.min(r.totalPage | 0, CONFIG.allPages.maxPagesPerThread);
-    if (!(maxPage > 1)) {
-      st.pages = 'unsupported';
-      return;
+  function makePagesProgress(r, manual) {
+    const total = Number(r.totalPage);
+    const progress = { status: 'idle', manual, total, items: new Map(), lastPage: 0, attempts: 0, retryAt: 0 };
+    if (!Number.isInteger(total) || total < 2 || Number(r.currentPage) !== 1
+      || typeof r.handleChangePage !== 'function' || !absorbPage(progress, replyList(r), 1)) {
+      progress.status = 'unsupported';
+    } else if (total > state.options.maxPages || total - 1 > state.options.pageBudget - state.stats.dispatched) {
+      progress.status = 'partial';
+      state.stats.partial++;
     }
-    let prog = st.pages && typeof st.pages === 'object' ? st.pages : null;
-    if (!prog) prog = st.pages = { merged: [], seen: new Set(), lastOk: 0, lastOkList: null, attempts: 0, retryAt: 0 };
-    const absorb = () => {
-      for (const item of r.list || []) {
-        const key = item && (item.rpid_str ?? item.rpid);
-        if (key == null || prog.seen.has(key)) continue;
-        prog.seen.add(key);
-        prog.merged.push(item);
-      }
-      prog.lastOkList = r.list.slice();
-    };
+    return progress;
+  }
 
-    let complete = true;
-    if (prog.lastOk < 1 && (r.currentPage | 0) === 1) {
-      absorb(); // 首包已在组件里，直接收集
-      prog.lastOk = 1;
-    }
-    while (complete && prog.lastOk < maxPage) {
-      const page = prog.lastOk + 1;
-      await sleep(CONFIG.allPages.pageGap);
-      if (!r.isConnected || !state.enabled || !state.loadAllPages) {
-        complete = false;
-        break;
-      }
-      const prevList = r.list;
-      if ((r.currentPage | 0) === page && typeof r.getList === 'function') r.getList();
-      else if (typeof r.handleChangePage === 'function') r.handleChangePage({ idx: page - 1, clickable: true });
+  function pageJobIsCurrent(job) {
+    const { r, host, st, progress } = job;
+    return isActive() && job.activity === activityEpoch && job.content === contentEpoch
+      && pageKey() === state.pageKey && r.isConnected && host.isConnected !== false && host.getAttribute('data-params') === job.hostKey
+      && rowState(r) === st && st.pages === progress
+      && (progress.manual || (state.loadAllPages && job.automatic === autoPagesEpoch));
+  }
+
+  async function waitPage(job, previous, target, startedAt, rejected) {
+    const { r } = job;
+    let sawSpinner = !!r.showSpinner;
+    while (r.isConnected && now() - startedAt < CONFIG.settleTimeout) {
+      if (r.showSpinner) sawSpinner = true;
       else {
-        st.pages = 'unsupported';
+        if (!pageJobIsCurrent(job)) return 'cancelled';
+        if (Number(r.currentPage) === target && r.list !== previous && replyList(r).length) return 'success';
+        if (r.list !== previous || !r.showPagination) return 'changed';
+        if ((sawSpinner || rejected()) && now() - startedAt >= CONFIG.settleDelay) return 'failed';
+      }
+      await sleep(CONFIG.settleCheck);
+    }
+    return pageJobIsCurrent(job) ? 'unknown' : 'cancelled';
+  }
+
+  function mergePages(r, progress) {
+    const previous = r.list;
+    const merged = [...progress.items.values()];
+    try {
+      r.list = merged;
+      r.showPagination = false;
+      if (typeof r.requestUpdate === 'function') r.requestUpdate();
+      if (r.showPagination !== false || r.list !== merged) throw new Error('分页组件未接受合并结果');
+    } catch (e) {
+      recordError('合并分页', e);
+      try {
+        r.list = previous;
+        r.showPagination = true;
+      } catch (restoreError) {
+        recordError('恢复分页', restoreError);
+      }
+      return false;
+    }
+    return true;
+  }
+
+  async function dispatchPage(job, t) {
+    const { r, progress } = job;
+    const target = progress.lastPage + 1;
+    const previous = r.list;
+    pagingRequest = job;
+    job.startedAt = t;
+    recordDispatch(t);
+    progress.attempts++;
+    let dispatchError = false;
+    const onError = (e) => {
+      dispatchError = true;
+      recordError('加载分页', e);
+    };
+    try {
+      try {
+        const result = r.handleChangePage({ idx: target - 1, clickable: true });
+        if (result && typeof result.then === 'function') Promise.resolve(result).catch(onError);
+      } catch (e) {
+        onError(e);
+      }
+      const result = await waitPage(job, previous, target, t, () => dispatchError);
+      if (!pageJobIsCurrent(job) || result === 'cancelled') {
+        progress.status = 'cancelled';
+        progress.manual = false;
         return;
       }
-      if (!(await waitPage(r, prevList))) {
-        complete = false;
-        break;
+      if (result === 'success' && Number(r.totalPage) === progress.total && absorbPage(progress, replyList(r), target)) {
+        refreshCommentTools();
+        if (target !== progress.total) return;
+        if (mergePages(r, progress)) {
+          progress.status = 'done';
+          state.stats.pagesMerged++;
+          return;
+        }
+      } else if (result === 'failed' && (Number(r.currentPage) === target || Number(r.currentPage) === progress.lastPage)) {
+        // 已确认站点请求结束，而且列表仍是上一页；只需要恢复对应页码。
+        r.currentPage = progress.lastPage;
+        if (progress.attempts < CONFIG.maxAttempts) {
+          progress.retryAt = now() + CONFIG.retryBackoff[progress.attempts - 1];
+          scheduleScan(progress.retryAt - now());
+          return;
+        }
       }
-      absorb();
-      prog.lastOk = page;
-    }
-
-    if (complete) {
-      try {
-        r.list = prog.merged.slice();
-        r.showPagination = false;
-        if (typeof r.requestUpdate === 'function') r.requestUpdate();
-      } catch (e) {
-        log('合并写入失败（忽略）', e);
+      progress.status = result === 'unknown' ? 'unknown' : 'failed';
+      if (progress.status === 'failed') state.stats.pagesFailed++;
+    } catch (e) {
+      recordError('分页结算', e);
+      if (pageJobIsCurrent(job)) {
+        progress.status = 'failed';
+        state.stats.pagesFailed++;
       }
-      st.pages = 'done';
-      state.stats.pagesMerged++;
-      log(`已合并 ${prog.merged.length} 条楼中楼回复`, r.root);
-      return;
+    } finally {
+      pagingRequest = null;
+      scheduleScan(0);
     }
-
-    // 失败：恢复到上一个成功页（页码与内容对应），分页器保留，稍后续传
-    if (prog.lastOk >= 1 && prog.lastOkList) {
-      try {
-        r.list = prog.lastOkList.slice();
-        r.currentPage = prog.lastOk;
-        if (typeof r.requestUpdate === 'function') r.requestUpdate();
-      } catch (e) {
-        recordError('全部页恢复', e);
-      }
-    }
-    prog.attempts++;
-    if (prog.attempts >= CONFIG.allPages.maxAttempts) st.pages = 'failed';
-    else prog.retryAt = now() + CONFIG.retryBackoff[Math.min(prog.attempts - 1, CONFIG.retryBackoff.length - 1)];
-    if (st.pages === 'failed') state.stats.pagesFailed++;
-    log('加载全部页未完成，已保留分页器，稍后重试', r.root, `已合并 ${prog.merged.length} 条`);
   }
 
-  function nextPagesJob() {
+  function maybeDispatchPage() {
+    if (pagingRequest || !isActive()) return;
     const t = now();
+    if (budgetLeft() <= 0) return;
+    const layout = new WeakMap();
     for (const host of getHosts()) {
       for (const r of replyRenderers(host)) {
-        const st = rstates.get(r);
-        if (!st || st.status !== 'done') continue;
-        const p = st.pages;
-        if (p === 'done' || p === 'failed' || p === 'unsupported') continue;
-        if (p && t < p.retryAt) continue; // 退避中
-        if (r.showSpinner === true || r.showPagination !== true || zoneOf(r) !== 'in') continue;
-        if (typeof r.handleChangePage !== 'function') {
-          st.pages = 'unsupported';
+        const st = rowState(r);
+        if (!st || !(st.pages?.manual || (state.loadAllPages && st.status === 'done'))) continue;
+        if (r.showSpinner || !r.showPagination || loginOf(r) !== 'available' || !isNear(positionOf(r, layout).zone)) continue;
+        const progress = st.pages ??= makePagesProgress(r, false);
+        if (progress.status !== 'idle') continue;
+        if (progress.retryAt > t) {
+          scheduleScan(progress.retryAt - t);
           continue;
         }
-        return { r, st };
+        if (Number(r.currentPage) !== progress.lastPage || r.list !== progress.lastList || Number(r.totalPage) !== progress.total) {
+          progress.status = 'changed';
+          continue;
+        }
+        if (progress.total > state.options.maxPages || progress.total - progress.lastPage > state.options.pageBudget - state.stats.dispatched) {
+          progress.status = 'partial';
+          state.stats.partial++;
+          continue;
+        }
+        const dispatchedAt = now();
+        const wait = dispatchWait(dispatchedAt);
+        if (wait) scheduleScan(wait);
+        else dispatchPage({ r, host, st, progress, hostKey: host.getAttribute('data-params'),
+          activity: activityEpoch, content: contentEpoch, automatic: autoPagesEpoch }, dispatchedAt);
+        return;
       }
-    }
-    return null;
-  }
-
-  let pagesBusy = false;
-  async function pagesLoop() {
-    if (pagesBusy || !state.enabled || !state.loadAllPages) return;
-    pagesBusy = true;
-    try {
-      for (let job; (job = nextPagesJob()); ) {
-        await loadAllPages(job.r, job.st);
-        if (!state.enabled || !state.loadAllPages) break;
-      }
-    } catch (e) {
-      recordError('加载全部页', e);
-    } finally {
-      pagesBusy = false;
     }
   }
 
   // ============================================================
-  // 调度：尾部防抖 + 最长等待 + 不丢唤醒
+  // 到期调度和交互事件的防抖互不覆盖。
   // ============================================================
   let timer = 0;
-  let waitStart = 0;
-  let scanning = false;
-  let dirty = false;
+  let scanDue = Infinity;
+  let eventTimer = 0;
+  let eventStarted = 0;
 
   function scheduleScan(delay = CONFIG.scanIdle) {
-    if (!state.enabled) return;
-    const t = now();
-    if (!timer) waitStart = t;
-    if (t - waitStart >= CONFIG.scanMaxWait) delay = 0;
+    if (!Number.isFinite(delay) || (!isActive() && !inflight.size && !pagingRequest)) return;
+    const due = now() + Math.max(0, delay);
+    if (due >= scanDue) return;
     clearTimeout(timer);
-    timer = setTimeout(runScan, delay);
+    scanDue = due;
+    timer = setTimeout(runScan, Math.max(0, due - now()));
+  }
+
+  function scheduleEventScan(delay) {
+    if (!isActive()) return;
+    const t = now();
+    if (!eventTimer) eventStarted = t;
+    clearTimeout(eventTimer);
+    eventTimer = setTimeout(() => {
+      eventTimer = 0;
+      scheduleScan(0);
+    }, Math.max(0, Math.min(delay, eventStarted + CONFIG.scanMaxWait - t)));
   }
 
   function runScan() {
     timer = 0;
-    if (scanning) {
-      dirty = true; // 扫描期间来的触发不丢弃，结束后补扫一次
-      return;
-    }
-    scanning = true;
+    scanDue = Infinity;
     try {
-      scan();
-      if (state.loadAllPages) pagesLoop();
+      if (!scan()) maybeDispatchPage();
     } catch (e) {
       recordError('扫描', e);
-    } finally {
-      scanning = false;
-      if (dirty) {
-        dirty = false;
-        scheduleScan(0);
-      }
     }
   }
 
@@ -527,11 +659,11 @@
 
   function observeRoot(root) {
     if (!root || observedRoots.has(root)) return;
-    observedRoots.add(root);
     try {
       observer.observe(root, { childList: true, subtree: true });
+      observedRoots.add(root);
     } catch (e) {
-      /* 忽略 */
+      recordError('观察评论区', e);
     }
   }
   function observeHost(host) {
@@ -539,28 +671,62 @@
   }
 
   function setupTriggers() {
-    observer = new MutationObserver(() => scheduleScan());
+    observer = new MutationObserver((records) => {
+      if (records.every(({ target }) => commentToolsDialog?.contains(target))) return;
+      scheduleEventScan(CONFIG.scanIdle);
+      scheduleCommentReading();
+    });
     observeRoot(document.documentElement);
 
-    window.addEventListener('scroll', () => scheduleScan(CONFIG.scrollDelay), { passive: true });
-    window.addEventListener('popstate', () => scheduleScan(0));
-
-    // 站点在页面内自己改写 URL（如加载后追加 ?vd_source=）：不是切页，只记账并补扫一次
-    setInterval(() => {
-      if (location.href !== state.rawUrl) {
-        const key = pageKey();
-        const rewrite = key === state.pageKey; // 仅追踪参数变化：站点自己改写，不是切页
-        if (rewrite) state.rewrites++;
-        else state.pageKey = key;
-        state.rawUrl = location.href;
-        log(rewrite ? '站点改写了 URL（不视为切页）' : '页面内切换', location.href.slice(0, 80));
+    window.addEventListener('scroll', () => scheduleEventScan(CONFIG.scrollDelay), { passive: true, capture: true });
+    window.addEventListener('popstate', () => {
+      refreshCommentTools();
+      scheduleScan(0);
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) activityEpoch++;
+      else {
         scheduleScan(0);
+        refreshCommentTools();
       }
-      if (!state.enabled || document.hidden) return;
-      for (const host of getHosts()) observeHost(host);
+    });
+    document.addEventListener('click', trackManualInteraction, true);
+    const stopAutoScroll = (event) => {
+      if (!event.isTrusted) return;
+      scrollKey = pageKey();
+      scrollDeadline = 0;
+    };
+    window.addEventListener('wheel', stopAutoScroll, { passive: true, capture: true });
+    window.addEventListener('touchmove', stopAutoScroll, { passive: true, capture: true });
+    window.addEventListener('keydown', (event) => {
+      if (['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' '].includes(event.key)) stopAutoScroll(event);
+    }, true);
+
+    setInterval(() => {
+      syncLocation();
+      refreshCommentTools();
       scheduleScan(0);
       maybeScrollToComments();
     }, CONFIG.pollInterval);
+  }
+
+  function trackManualInteraction(event) {
+    if (!event.isTrusted) return;
+    const path = event.composedPath();
+    const r = path.find((node) => node.localName === 'bili-comment-replies-renderer');
+    if (!r) return;
+    const st = rowState(r);
+    const controls = path.some((node) => ['view-more', 'pagination', 'revert'].includes(node.id)
+      || node.localName === 'bili-comment-pagination');
+    if (!controls && !(st?.pages?.status === 'idle')) return;
+    const current = st || newRowState(r);
+    if (current.status === 'failed') state.stats.failed--;
+    if (current.pages?.status === 'failed') state.stats.pagesFailed--;
+    current.status = 'manual';
+    current.revision++;
+    current.pages = null;
+    // 已派发的首包仍占名额，直到确认结束或超时。
+    scheduleScan(0);
   }
 
   // ============================================================
@@ -573,10 +739,32 @@
     try {
       const u = new URL(location.href);
       for (const k of [...u.searchParams.keys()]) if (TRACKING_PARAMS.test(k)) u.searchParams.delete(k);
+      u.searchParams.sort();
       return u.origin + u.pathname + u.search;
     } catch (e) {
       return location.href;
     }
+  }
+
+  function syncLocation() {
+    if (location.href === state.rawUrl) return;
+    state.rawUrl = location.href;
+    const key = pageKey();
+    if (key === state.pageKey) {
+      state.rewrites++;
+      return;
+    }
+    state.pageKey = key;
+    contentEpoch++;
+    resetCommentReading();
+    for (const key of Object.keys(state.stats)) state.previousStats[key] += state.stats[key];
+    state.stats = newStats();
+    state.paused = false;
+    rstates = new WeakMap();
+    seen = new WeakSet();
+    inflight.clear();
+    activeHosts.clear();
+    registerMenus();
   }
 
   let scrollKey = '';
@@ -585,11 +773,18 @@
 
   function isHostLoaded(host) {
     const sr = host.shadowRoot;
-    return !!sr && sr.children.length > 0 && !sr.querySelector('#spinner-container');
+    return !!sr && !!sr.querySelector('#contents, #feed, bili-comment-thread-renderer') && !sr.querySelector('#spinner-container');
+  }
+
+  function nearestHost() {
+    const layout = new WeakMap();
+    const hosts = [...getHosts()].map((host) => ({ host, position: positionOf(host, layout, true) }));
+    return hosts.filter(({ position }) => position.zone !== 'hidden')
+      .sort((a, b) => a.position.distance - b.position.distance)[0]?.host;
   }
 
   function maybeScrollToComments() {
-    if (!state.autoScroll || !state.enabled) return;
+    if (!state.autoScroll || !isActive()) return;
     const t = now();
     const key = pageKey();
     if (key !== scrollKey) {
@@ -598,10 +793,10 @@
       scrollDeadline = t + CONFIG.scrollWindow;
     }
     if (scrollTries >= CONFIG.scrollMaxTries || t > scrollDeadline) return;
-    const host = getHosts()[0];
+    const host = nearestHost();
     if (!host || isHostLoaded(host)) return;
     const rect = host.getBoundingClientRect();
-    if (rect.width > 0 && rect.top < window.innerHeight && rect.bottom > 0) return; // 已在视口内，等懒加载即可
+    if (rect.top >= 0 && rect.top < window.innerHeight) return; // 已在视口内，等懒加载即可
     scrollTries++;
     try {
       host.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -621,6 +816,7 @@
     if (typeof GM_registerMenuCommand !== 'function') return;
     try {
       const old = menuIds.get(id);
+      if (menuIds.has(id) && !canRenew) return;
       if (old !== undefined && canRenew) GM_unregisterMenuCommand(old);
       const newId = GM_registerMenuCommand(title, fn);
       menuIds.set(id, newId);
@@ -633,22 +829,22 @@
   function registerMenus() {
     setMenu('enable', `${mark(state.enabled)}自动展开楼中楼`, () => {
       state.enabled = !state.enabled;
+      activityEpoch++;
       save('BCE_ENABLED', state.enabled);
       console.log(TAG, state.enabled ? '已启用' : '已停用');
       registerMenus();
-      if (state.enabled) {
-        if (observer) observeRoot(document.documentElement);
-        scheduleScan(0);
-      }
+      scheduleScan(0);
     });
     setMenu('allPages', `${mark(state.loadAllPages)}加载楼中楼全部页（实验，请求较多）`, () => {
       state.loadAllPages = !state.loadAllPages;
+      autoPagesEpoch++;
+      if (state.loadAllPages) resetPagePlans(['cancelled']);
       save('BCE_ALL_PAGES', state.loadAllPages);
       console.log(TAG, '加载全部页：', state.loadAllPages);
       registerMenus();
       scheduleScan(0);
     });
-    setMenu('scroll', `${mark(state.autoScroll)}打开页面时滚动到评论区`, () => {
+    setMenu('scroll', `${mark(state.autoScroll)}进入页面时唤醒未加载评论区`, () => {
       state.autoScroll = !state.autoScroll;
       save('BCE_AUTOSCROLL', state.autoScroll);
       console.log(TAG, '自动滚动：', state.autoScroll);
@@ -659,9 +855,26 @@
         maybeScrollToComments();
       }
     });
+    setMenu('pause', canRenew && state.paused ? '继续本页自动处理' : '切换本页暂停状态', () => {
+      syncLocation();
+      state.paused = !state.paused;
+      activityEpoch++;
+      console.log(TAG, state.paused ? '本页已暂停' : '本页已恢复');
+      registerMenus();
+      scheduleScan(0);
+    });
+    setMenu('settings', '⚙ 展开设置', showSettings);
+    setMenu('commentTools', '💬 评论工具：搜索与本地记录', showCommentTools);
+    setMenu('jump', '跳到当前评论区', () => {
+      const host = nearestHost();
+      if (host) host.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      else console.info(TAG, '未找到可跳转的评论区');
+    });
+    setMenu('oneThread', '加载视口中央附近一楼的后续页', queueVisibleThread);
     setMenu('scan', '🔄 本页立即检查一次', () => {
-      scan();
-      console.log(TAG, `已检查：累计展开 ${state.stats.expanded} 个楼层，失败 ${state.stats.failed} 个`);
+      syncLocation();
+      scheduleScan(0);
+      console.log(TAG, isActive() ? '已安排本页立即检查，仍遵守限速与范围设置' : '当前已暂停；未安排新请求');
     });
     setMenu('retry', '🔁 重试本页失败的楼层', retryFailed);
     setMenu('diag', '🔎 诊断评论区结构', diagnose);
@@ -673,107 +886,194 @@
     });
   }
 
-  function diagnose() {
-    const hosts = getHosts();
-    console.log(TAG, `v${VERSION} 评论区宿主: ${hosts.length} 个`, hosts[0] || '未找到 bili-comments');
-    if (!hosts.length) {
-      console.warn(TAG, '页面可能未挂载评论区（未滚入视口/页面类型不支持/已改版）');
+  function resetPagePlans(statuses) {
+    for (const host of getHosts()) {
+      for (const r of replyRenderers(host)) {
+        const st = rowState(r);
+        if (st?.pages && statuses.includes(st.pages.status)) st.pages = null;
+      }
+    }
+  }
+
+  function queueVisibleThread() {
+    syncLocation();
+    if (!isActive()) {
+      console.info(TAG, '当前已暂停；未安排分页');
       return;
     }
-    hosts.forEach((host, i) => {
-      const sr = host.shadowRoot;
-      const loaded = isHostLoaded(host);
-      const threads = sr ? sr.querySelectorAll('bili-comment-thread-renderer').length : 0;
-      let pending = 0,
-        done = 0,
-        failed = 0,
-        busy = 0,
-        login = null;
-      const samples = [];
-      for (const r of replyRenderers(host)) {
-        if (login === null) login = !!r.user;
-        const st = rstates.get(r);
-        if (st && st.status === 'pending') busy++;
-        if (st && st.status === 'done') done++;
-        if (st && st.status === 'failed') failed++;
-        if (viewMoreButton(r)) pending++;
-        if (samples.length < 3) {
-          samples.push({
-            root: r.root,
-            回复数: r.count,
-            已加载: (r.list || []).length,
-            加载中: r.showSpinner === true,
-            已登录: !!r.user,
-            状态: st ? st.status : '未处理',
-          });
-        }
+    const layout = new WeakMap();
+    const rows = [...getHosts()].flatMap((host) => [...replyRenderers(host)])
+      .filter((r) => r.showPagination && !r.showSpinner && loginOf(r) === 'available' && Number(r.currentPage) === 1
+        && positionOf(r, layout).zone === 'visible');
+    const centerDistance = (r) => {
+      const { top, bottom } = r.getBoundingClientRect();
+      return Math.abs((top + bottom - window.innerHeight) / 2);
+    };
+    const r = rows.sort((a, b) => centerDistance(a) - centerDistance(b))[0];
+    if (!r) {
+      console.info(TAG, '请先在视口内展开一楼，并让原生分页停在第 1 页');
+      return;
+    }
+    const st = rowState(r) || newRowState(r);
+    if (pagingRequest?.r === r) {
+      console.info(TAG, '此楼正在加载分页');
+      return;
+    }
+    if (st.pages?.status === 'failed') state.stats.pagesFailed--;
+    st.pages = makePagesProgress(r, true);
+    if (st.pages.status !== 'idle') {
+      console.info(TAG, st.pages.status === 'partial' ? '超过页数或本页请求预算；已保留原生分页' : '无法确认分页结构；已保留原生分页');
+      return;
+    }
+    console.info(TAG, `已安排视口中央附近一楼的后续 ${st.pages.total - 1} 页`);
+    scheduleScan(0);
+  }
+
+  function openDialog(title, markup) {
+    const dialog = document.createElement('dialog');
+    dialog.style.cssText = 'max-width:min(90vw,42rem);max-height:85vh;overflow:auto;padding:1.25rem;color:#18191c;background:white;border:1px solid #ddd;border-radius:8px;font:15px system-ui';
+    dialog.innerHTML = `<h2>${title}</h2>${markup}`;
+    dialog.addEventListener('close', () => dialog.remove(), { once: true });
+    document.body.append(dialog);
+    dialog.showModal();
+    return dialog;
+  }
+
+  function showSettings() {
+    const dialog = openDialog('B 站评论展开设置', `
+      <form method="dialog">
+        <p><label>速率预设 <select name="preset"><option value="balanced">平衡</option>
+          <option value="economy">省请求</option><option value="custom">自定义</option></select></label></p>
+        <p><label>预展开范围（上下各多少倍有效视口，0 为仅可见）
+          <input name="viewportMargin" type="number" min="0" max="2" step="0.25" required></label></p>
+        <p><label><input name="catchUp" type="checkbox"> 空闲时补展开经过的楼层</label></p>
+        <details><summary>高级设置</summary>
+          <p><label>最小触发间隔（毫秒） <input name="triggerGap" type="number" min="300" max="2000" required></label></p>
+          <p><label>脚本在途任务上限 <input name="maxInFlight" type="number" min="1" max="2" required></label></p>
+          <p><label>每楼页数上限（含首包） <input name="maxPages" type="number" min="1" max="10" required></label></p>
+          <p><label>本页脚本触发预算（含重试和分页） <input name="pageBudget" type="number" min="1" max="300" required></label></p>
+        </details>
+        <p><button type="submit">保存</button> <button type="button" data-defaults>恢复默认值</button>
+          <button type="button" data-cancel>取消</button></p>
+      </form>`);
+    const form = dialog.querySelector('form');
+    const fields = form.elements;
+    function showPreset() {
+      const values = PRESETS[fields.preset.value];
+      for (const key of ['triggerGap', 'maxInFlight']) {
+        fields[key].readOnly = !!values;
+        if (values) fields[key].value = values[key];
       }
-      console.log(TAG, `宿主#${i} ${host.getAttribute('data-params') || ''} lazy=${host.hasAttribute('lazy-load')} 已加载=${loaded}`);
-      console.log(TAG, `顶层评论 ${threads}；待展开 ${pending}；已完成 ${done}；失败 ${failed}；加载中 ${busy}；登录态=${login}`);
-      if (samples.length) console.log(TAG, '样本:', samples);
-      if (loaded && threads > 0 && samples.length === 0) console.warn(TAG, '有评论线程但找不到楼中楼容器，B 站可能已改版');
-      if (!login && pending > 0) console.warn(TAG, '未登录：B 站限制未登录用户展开楼中楼');
+    }
+    function fill(options) {
+      fields.preset.value = options.preset;
+      fields.catchUp.checked = options.catchUp;
+      for (const key of Object.keys(OPTION_RANGES)) fields[key].value = options[key];
+      showPreset();
+    }
+    fill(state.options);
+    fields.preset.addEventListener('change', showPreset);
+    dialog.querySelector('[data-defaults]').addEventListener('click', () => fill(DEFAULT_OPTIONS));
+    dialog.querySelector('[data-cancel]').addEventListener('click', () => dialog.close());
+    form.addEventListener('submit', () => {
+      const values = { version: DEFAULT_OPTIONS.version, preset: fields.preset.value, catchUp: fields.catchUp.checked };
+      for (const key of Object.keys(OPTION_RANGES)) values[key] = fields[key].valueAsNumber;
+      if (!values.catchUp) seen = new WeakSet();
+      state.options = validateOptions(values);
+      if (pagingRequest && pagingRequest.progress.total > state.options.maxPages) activityEpoch++;
+      save('BCE_OPTIONS', state.options);
+      resetPagePlans(['partial', 'cancelled']);
+      scheduleScan(0);
     });
   }
 
+  function diagnose() {
+    const report = buildReport();
+    console.log(TAG, '当前评论区诊断：', report);
+  }
+
   // 结构化诊断报告（反馈问题时请一并提供）
+  function pageType() {
+    const { hostname, pathname } = new URL(location.href);
+    if (hostname === 'space.bilibili.com') return 'space';
+    if (hostname === 't.bilibili.com') return 'dynamic';
+    return pathname.match(/(?:^|\/)(video|bangumi\/play|medialist\/play|opus)\//)?.[1] ?? 'other';
+  }
+
+  function blockerFor(r, st, position, button, t) {
+    if (st?.status === 'manual') return 'manual';
+    if (st?.status === 'failed') return 'failed';
+    if (inflight.has(r)) return 'inFlight';
+    if (st?.status === 'done') return st.pages?.status ?? 'expanded';
+    if (!button && !(st?.before && typeof r.getList === 'function')) return r.shadowRoot ? 'noButton' : 'shadowUnavailable';
+    if (!isActive()) return state.enabled ? (state.paused ? 'paused' : 'background') : 'disabled';
+    if (r.showSpinner) return 'siteLoading';
+    const login = loginOf(r);
+    if (login !== 'available') return login === 'unknown' ? 'loginUnknown' : 'loginUnavailable';
+    if (!isNear(position.zone) && !(position.zone === 'far' && state.options.catchUp && seen.has(r)
+      && state.stats.catchUp < CONFIG.catchUpBudget)) return 'outOfRange';
+    if (st && st.notBefore > t) return 'backoff';
+    if (state.stats.dispatched >= state.options.pageBudget) return 'budget';
+    return dispatchWait(t) ? 'throttled' : 'ready';
+  }
+
   function buildReport() {
+    syncLocation();
+    const t = now();
     const hosts = [];
+    const layout = new WeakMap();
+    let oldest = pagingRequest ? t - pagingRequest.startedAt : 0;
+    for (const r of inflight) oldest = Math.max(oldest, t - (rstates.get(r)?.since ?? t));
     for (const host of getHosts()) {
       const sr = host.shadowRoot;
       const h = {
-        params: host.getAttribute('data-params') || '',
+        shadow: !!sr,
         loaded: isHostLoaded(host),
-        threads: 0,
-        viewMore: 0, // 仍显示「点击查看」的楼层数
-        done: 0,
-        failed: 0,
-        pending: 0,
+        threads: sr ? sr.querySelectorAll('bili-comment-thread-renderer').length : 0,
+        renderers: 0,
+        viewMore: 0,
         pager: 0,
-        expandSpans: 0, // 专栏/动态类评论的「展开」数量（脚本不应触碰）
-        login: null,
-        api: null,
-        byCount: {},
+        login: { available: 0, unavailable: 0, unknown: 0 },
+        api: { getList: 0, handleChangePage: 0 },
+        reasons: {},
+        pagination: {},
         samples: [],
       };
-      const threads = sr ? sr.querySelectorAll('bili-comment-thread-renderer') : [];
-      for (const thread of threads) {
-        const tsr = thread.shadowRoot;
-        const cr = tsr && tsr.querySelector('bili-comment-renderer');
-        if (cr && cr.shadowRoot && cr.shadowRoot.querySelector('#expand')) h.expandSpans++;
-      }
+      const samples = [];
       for (const r of replyRenderers(host)) {
-        h.threads++;
-        if (h.login === null) h.login = !!r.user;
-        if (h.api === null) h.api = { handleViewMore: typeof r.handleViewMore, getList: typeof r.getList, handleChangePage: typeof r.handleChangePage };
         const st = rstates.get(r);
-        if (st && st.status === 'done') h.done++;
-        if (st && st.status === 'failed') h.failed++;
-        if (st && st.status === 'pending') h.pending++;
-        if (viewMoreButton(r)) h.viewMore++;
-        if (r.showPagination === true) h.pager++;
-        const c = Number(r.count) || 0;
-        const bucket = c === 0 ? '0' : c <= 10 ? '1-10' : c <= 50 ? '11-50' : '50+';
-        const b = (h.byCount[bucket] = h.byCount[bucket] || { total: 0, done: 0, failed: 0 });
-        b.total++;
-        if (st && st.status === 'done') b.done++;
-        if (st && st.status === 'failed') b.failed++;
-        if (st && st.status !== 'done' && h.samples.length < 5) {
-          h.samples.push({ root: r.root, count: c, list: (r.list || []).length, status: st ? st.status : 'untouched', attempts: st ? st.attempts : 0, spinner: r.showSpinner === true, button: !!viewMoreButton(r) });
+        const button = !!viewMoreButton(r);
+        const position = positionOf(r, layout);
+        const reason = blockerFor(r, st, position, button, t);
+        h.renderers++;
+        h.login[loginOf(r)]++;
+        if (typeof r.getList === 'function') h.api.getList++;
+        if (typeof r.handleChangePage === 'function') h.api.handleChangePage++;
+        if (button) h.viewMore++;
+        if (r.showPagination) h.pager++;
+        h.reasons[reason] = (h.reasons[reason] ?? 0) + 1;
+        if (st?.pages) h.pagination[st.pages.status] = (h.pagination[st.pages.status] ?? 0) + 1;
+        if (button || st?.status === 'pending' || st?.status === 'failed' || st?.pages?.status === 'unknown') {
+          samples.push({ reason, zone: position.zone, button, attempts: st?.attempts ?? 0,
+            list: replyList(r).length, spinner: r.showSpinner === true, ageMs: st?.status === 'pending' ? Math.round(t - st.since) : null });
         }
       }
+      h.samples = samples.sort((a, b) => (b.ageMs ?? -1) - (a.ageMs ?? -1)).slice(0, 5);
       hosts.push(h);
     }
     return {
       version: VERSION,
       time: new Date().toISOString(),
-      url: location.href,
-      pageKey: state.pageKey,
+      pageType: pageType(),
       rewrites: state.rewrites,
       uptimeSec: Math.round((Date.now() - state.startedAt) / 1000),
-      settings: { enabled: state.enabled, loadAllPages: state.loadAllPages, autoScroll: state.autoScroll },
-      stats: state.stats,
-      errors: state.errors,
+      settings: { enabled: state.enabled, paused: state.paused, loadAllPages: state.loadAllPages, autoScroll: state.autoScroll, ...state.options },
+      stats: { ...state.stats },
+      sessionStats: Object.fromEntries(Object.entries(state.stats).map(([key, value]) => [key, state.previousStats[key] + value])),
+      queue: { hostStatus: hosts.length ? 'found' : 'missing', inFlight: activeCount(), oldestMs: Math.round(oldest),
+        nextScanInMs: Number.isFinite(scanDue) ? Math.max(0, Math.round(scanDue - t)) : null,
+        budgetRemaining: Math.max(0, state.options.pageBudget - state.stats.dispatched) },
+      errors: [...state.errors],
       gm: {
         registerMenu: typeof GM_registerMenuCommand,
         unregisterMenu: typeof GM_unregisterMenuCommand,
@@ -787,26 +1087,1000 @@
   }
 
   function copyReport() {
-    const text = JSON.stringify(buildReport());
-    let copied = false;
-    try {
+    const dialog = openDialog('诊断报告预览', `
+      <textarea aria-label="脱敏诊断报告" rows="14" cols="70" style="max-width:100%;box-sizing:border-box" readonly></textarea>
+      <p aria-live="polite"></p>
+      <button type="button" data-copy>复制</button>
+      <form method="dialog" style="display:inline"><button>关闭</button></form>`);
+    const text = JSON.stringify(buildReport(), null, 2);
+    const preview = dialog.querySelector('textarea');
+    const status = dialog.querySelector('[aria-live]');
+    preview.value = text;
+    dialog.querySelector('[data-copy]').addEventListener('click', async () => {
       if (typeof GM_setClipboard === 'function') {
-        GM_setClipboard(text, 'text');
-        copied = true;
+        try {
+          await GM_setClipboard(text, 'text');
+          status.textContent = '已复制';
+          return;
+        } catch (e) {
+          recordError('管理器剪贴板', e);
+        }
       }
+      try {
+        await navigator.clipboard.writeText(text);
+        status.textContent = '已复制';
+      } catch (e) {
+        preview.select();
+        status.textContent = '自动复制失败，已选中文本，请手动复制。';
+      }
+    });
+  }
+
+  // ============================================================
+  // 评论工具：只读采集、搜索和快照
+  // ============================================================
+  const COMMENT_LIMIT = 5000;
+  const COMMENT_BYTES = 8 * 1024 * 1024;
+  const RECORD_LIMIT = 200;
+  const RECORD_BYTES = 5 * 1024 * 1024;
+  const RECORD_PREFIX = 'BCE_RECORD_';
+  const RECORD_META_PREFIX = 'BCE_RECORD_TITLE_';
+  const encoder = new TextEncoder();
+  const commentContexts = new Map();
+  const retiredHosts = new WeakMap();
+  const anonymousKeys = new WeakMap();
+  let anonymousSequence = 0;
+  let commentReadTimer = 0;
+  let commentToolsDialog = null;
+  let updateCommentTools = null;
+  const byteSize = (value) => encoder.encode(JSON.stringify(value)).length;
+  const plainText = (value) => typeof value === 'string' ? value : '';
+  const normalizeSearch = (value) => value.normalize('NFKC').toLowerCase();
+
+  function digits(value) {
+    if (typeof value === 'number' && !Number.isSafeInteger(value)) return null;
+    if (!['number', 'bigint', 'string'].includes(typeof value)) return null;
+    const text = String(value);
+    return /^\d+$/.test(text) ? text.replace(/^0+(?=\d)/, '') : null;
+  }
+
+  function parseUid(value) {
+    const text = value.trim();
+    const direct = digits(text);
+    if (direct) return direct === '0' ? null : direct;
+    try {
+      const url = new URL(text);
+      if (url.origin !== 'https://space.bilibili.com' || url.username || url.password) return null;
+      const uid = digits(url.pathname.split('/')[1]);
+      return uid === '0' ? null : uid;
+    } catch {
+      return null;
+    }
+  }
+
+  function sourcePage() {
+    const url = new URL(location.href);
+    const part = url.searchParams.get('p');
+    url.search = '';
+    url.hash = '';
+    if (pageType() === 'video' && part && /^\d+$/.test(part)) url.searchParams.set('p', part);
+    return url.href;
+  }
+
+  function videoPath(url) {
+    try {
+      const link = new URL(url, location.origin);
+      return link.hostname === 'www.bilibili.com' ? link.pathname.match(/\/video\/((?:BV|av)[\da-z]+)\/?$/i)?.[1] : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function verifiedUploader() {
+    if (pageType() !== 'video') return null;
+    const video = videoPath(location.href);
+    if (!video) return null;
+    const candidates = new Set();
+    for (const node of document.querySelectorAll('script[type="application/ld+json"]')) {
+      try {
+        const data = JSON.parse(node.textContent);
+        if (data?.['@type'] !== 'VideoObject' || videoPath(data.url ?? data['@id']) !== video) continue;
+        const uid = parseUid(plainText(data.author?.url ?? data.author?.['@id']));
+        if (uid) candidates.add(uid);
+      } catch {
+        // 与当前视频无关或不是可解析的结构化数据。
+      }
+    }
+    return candidates.size === 1 ? [...candidates][0] : null;
+  }
+
+  const sameHostContent = (left, right) => left && right && left.type === right.type && left.oid === right.oid;
+
+  function hostContent(host) {
+    const raw = host.getAttribute('data-params') || '';
+    let parsed;
+    const csv = raw.match(/^(\d+),(\d+)$/);
+    if (csv) parsed = { type: csv[1], oid: csv[2] };
+    else {
+      try { parsed = JSON.parse(raw); } catch { parsed = Object.fromEntries(new URLSearchParams(raw)); }
+    }
+    const oid = digits(parsed?.oid ?? host.oid);
+    const type = digits(parsed?.type ?? host.type);
+    return oid && oid !== '0' && type && type !== '0' ? { oid, type } : null;
+  }
+
+  function commentContext(host) {
+    const source = sourcePage();
+    const identity = hostContent(host);
+    const rawHost = host.getAttribute('data-params') || '';
+    const retired = retiredHosts.get(host);
+    if (retired) {
+      const sourceChanged = retired.source !== source
+        && !(videoPath(retired.source) && videoPath(retired.source) === videoPath(source));
+      const unchanged = retired.identity && identity ? sameHostContent(retired.identity, identity) : retired.rawHost === rawHost;
+      if (sourceChanged && unchanged && retired.thread === host.shadowRoot?.querySelector('bili-comment-thread-renderer')) return null;
+      retiredHosts.delete(host);
+    }
+    let context = commentContexts.get(host);
+    if (context && (context.source !== source || (identity || context.identity ? !sameHostContent(context.identity, identity) : context.rawHost !== rawHost))) {
+      commentContexts.delete(host);
+      context = null;
+    }
+    if (!context) {
+      context = { source, identity, rawHost, type: pageType(), items: new Map(), caps: new Map(),
+        bytes: 0, evicted: false, uploader: null, thread: null, version: 0, hasShadow: false };
+      commentContexts.set(host, context);
+    }
+    return context;
+  }
+
+  function resetCommentReading() {
+    for (const [host, context] of commentContexts) {
+      retiredHosts.set(host, { source: context.source, identity: context.identity, rawHost: context.rawHost, thread: context.thread });
+    }
+    commentContexts.clear();
+  }
+
+  function itemPayload(renderer) {
+    for (const value of [renderer?.comment, renderer?.data, renderer?.reply, renderer?.item, renderer?.commentData]) {
+      if (value && typeof value === 'object' && (value.content || value.member || value.rpid_str || value.rpid)) return value;
+    }
+    return null;
+  }
+
+  function directCommentId(data) {
+    const id = digits(data?.rpid_str ?? data?.rpid);
+    return id === '0' ? null : id;
+  }
+
+  function projectComment(data, element, isRoot, rootId) {
+    const shadow = element?.shadowRoot;
+    const body = shadow?.querySelector('#message, #content #message, bili-rich-text');
+    const message = plainText(data?.content?.message) || plainText(body?.innerText ?? body?.textContent);
+    if (!message.trim()) return null;
+    const id = directCommentId(data) || directCommentId({ rpid_str: element?.getAttribute('data-rpid') });
+    if (!id && !element && (!data || typeof data !== 'object')) return null;
+    const token = element || data;
+    if (!id && !anonymousKeys.has(token)) anonymousKeys.set(token, `local:${++anonymousSequence}`);
+    const directParent = digits(data?.parent_str ?? data?.parent);
+    const parentId = !isRoot && directParent && directParent !== '0' && directParent !== id ? directParent : null;
+    const authorAnchor = shadow?.querySelector('#user-name a, #user a[href*="space.bilibili.com"], a#user-name');
+    const uid = digits(data?.mid_str ?? data?.member?.mid_str ?? data?.member?.mid ?? data?.mid)
+      || parseUid(plainText(authorAnchor?.href));
+    const nickname = plainText(data?.member?.uname) || plainText(authorAnchor?.textContent?.trim());
+    const seconds = Number(data?.ctime);
+    return {
+      key: id || anonymousKeys.get(token), id, rootId: isRoot ? id || rootId || anonymousKeys.get(token) : rootId,
+      parentId, level: isRoot ? 'root' : 'reply', text: message,
+      author: { uid: uid && uid !== '0' ? uid : null, nickname },
+      publishedAt: Number.isFinite(seconds) && seconds > 0 && seconds < 8.64e12 ? new Date(seconds * 1000).toISOString() : null,
+    };
+  }
+
+  function putComment(context, item) {
+    const old = context.items.get(item.key);
+    if (old) {
+      const original = old.comment;
+      if (original.level !== item.level || original.rootId !== item.rootId) return;
+      const relationConflict = old.relationConflict || !!(original.parentId && item.parentId && original.parentId !== item.parentId);
+      item.parentId = relationConflict ? null : item.parentId || original.parentId;
+      if (original.author.uid && item.author.uid && original.author.uid !== item.author.uid) item.author = original.author;
+      else {
+        item.author.uid ||= original.author.uid;
+        item.author.nickname ||= original.author.nickname;
+      }
+      item.publishedAt ||= original.publishedAt;
+      item.observedAt = original.observedAt;
+      if (JSON.stringify(item) === JSON.stringify(original) && relationConflict === old.relationConflict) return;
+      context.bytes -= old.bytes;
+      old.relationConflict = relationConflict;
+    }
+    item.observedAt = new Date().toISOString();
+    const bytes = byteSize(item);
+    context.items.set(item.key, { comment: item, normalized: normalizeSearch(item.text), bytes: bytes + item.text.length * 2,
+      relationConflict: old?.relationConflict ?? false });
+    context.bytes += context.items.get(item.key).bytes;
+    context.version++;
+  }
+
+  function readCommentHost(host, context) {
+    const shadow = host.shadowRoot;
+    if (context.hasShadow !== !!shadow) context.version++;
+    context.hasShadow = !!shadow;
+    if (!shadow) return;
+    observeHost(host);
+    const threads = shadow.querySelectorAll('bili-comment-thread-renderer');
+    context.thread = threads[0] ?? null;
+    const live = new Set();
+    const caps = context.caps;
+    for (const thread of threads) {
+      const root = thread.shadowRoot;
+      if (!root) continue;
+      const renderer = root.querySelector('bili-comment-renderer#comment, bili-comment-renderer');
+      const replies = root.querySelector('bili-comment-replies-renderer');
+      if (observer) {
+        observeRoot(root);
+        observeRoot(renderer?.shadowRoot);
+        observeRoot(replies?.shadowRoot);
+      }
+      const data = itemPayload(renderer) || itemPayload(thread);
+      const rowOid = digits(data?.oid_str ?? data?.oid ?? thread.oid);
+      const rowType = digits(data?.type ?? thread.type);
+      if (context.identity && ((rowOid && rowOid !== '0' && rowOid !== context.identity.oid)
+        || (rowType && rowType !== '0' && rowType !== context.identity.type))) continue;
+      const stableRoot = directCommentId(data) || directCommentId({ rpid_str: replies?.root });
+      const top = projectComment(data, renderer, true, stableRoot);
+      if (top) {
+        live.add(top.key);
+        putComment(context, top);
+      }
+      const floor = top?.rootId || stableRoot;
+      if (!floor) continue;
+      const rawCount = data?.rcount ?? data?.count ?? replies?.count;
+      const expected = Number(rawCount);
+      if (rawCount != null && Number.isSafeInteger(expected) && expected >= 0 && caps.get(floor) !== expected) {
+        caps.set(floor, expected);
+        context.version++;
+      }
+      const replyElements = replies?.shadowRoot?.querySelectorAll('bili-comment-reply-renderer, bili-comment-renderer') || [];
+      for (const element of replyElements) {
+        const payload = itemPayload(element);
+        const rootId = digits(payload?.root_str ?? payload?.root);
+        if (rootId && rootId !== '0' && floor !== rootId) continue;
+        const item = projectComment(payload, element, false, floor);
+        if (item) {
+          live.add(item.key);
+          putComment(context, item);
+        }
+      }
+      const packages = [...(Array.isArray(data?.replies) ? data.replies : []), ...replyList(replies || {})];
+      for (const itemData of packages) {
+        const rootId = digits(itemData?.root_str ?? itemData?.root);
+        if (rootId && rootId !== '0' && floor !== rootId) continue;
+        const item = projectComment(itemData, null, false, floor);
+        if (item) {
+          live.add(item.key);
+          putComment(context, item);
+        }
+      }
+    }
+    // 每次先淘汰已卸载、最早进入缓存的评论。
+    if (context.items.size > COMMENT_LIMIT || context.bytes > COMMENT_BYTES) {
+      const keys = [...context.items.keys()];
+      for (const key of [...keys.filter((key) => !live.has(key)), ...keys.filter((key) => live.has(key))]) {
+        context.bytes -= context.items.get(key).bytes;
+        context.items.delete(key);
+        context.evicted = true;
+        context.version++;
+        if (context.items.size <= COMMENT_LIMIT && context.bytes <= COMMENT_BYTES) break;
+      }
+    }
+    if (caps.size > COMMENT_LIMIT) {
+      for (const key of caps.keys()) {
+        if (!live.has(key)) caps.delete(key);
+        if (caps.size <= COMMENT_LIMIT) break;
+      }
+      while (caps.size > COMMENT_LIMIT) caps.delete(caps.keys().next().value);
+    }
+  }
+
+  function refreshCommentTools() {
+    if (document.hidden) return;
+    try {
+      syncLocation();
+      const hosts = new Set(getHosts());
+      for (const host of commentContexts.keys()) {
+        if (!hosts.has(host)) commentContexts.delete(host);
+      }
+      const metadataUploader = verifiedUploader();
+      for (const host of hosts) {
+        const context = commentContext(host);
+        if (!context) continue;
+        const hostUploader = context.identity && digits(host.oid) === context.identity.oid
+          && digits(host.type) === context.identity.type ? digits(host.upMid) : null;
+        const uploader = metadataUploader && hostUploader && hostUploader !== '0' && metadataUploader !== hostUploader
+          ? null : metadataUploader || (hostUploader !== '0' ? hostUploader : null);
+        if (context.uploader !== uploader) {
+          context.uploader = uploader;
+          context.version++;
+        }
+        readCommentHost(host, context);
+      }
+      updateCommentTools?.();
     } catch (e) {
-      /* 忽略 */
+      recordError('读取评论工具数据', e);
     }
-    if (!copied && navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(
-        () => console.log(TAG, '诊断报告已复制到剪贴板'),
-        () => console.log(TAG, '诊断报告复制失败，请从下方手动复制')
-      );
+  }
+
+  function scheduleCommentReading() {
+    if (commentReadTimer || document.hidden) return;
+    commentReadTimer = setTimeout(() => {
+      commentReadTimer = 0;
+      refreshCommentTools();
+    }, 250);
+  }
+
+  function searchTerms(query) {
+    const parts = [];
+    const tokens = query.match(/"[^"]*"|[^"\s]+|"/gu) || [];
+    for (const token of tokens) {
+      if (token === '"') return null;
+      const text = token.startsWith('"') ? token.slice(1, -1) : token;
+      if (text.trim()) parts.push(normalizeSearch(text));
+    }
+    return parts;
+  }
+
+  function findComments(context, terms, level, author) {
+    const matches = [];
+    for (const { comment, normalized } of context.items.values()) {
+      if (level !== 'all' && comment.level !== level) continue;
+      if (author?.uid && comment.author.uid !== author.uid) continue;
+      if (author?.nickname && (comment.author.uid || normalizeSearch(comment.author.nickname) !== author.nickname)) continue;
+      if (terms.every((term) => normalized.includes(term))) matches.push(comment);
+    }
+    return matches;
+  }
+
+  function floorItems(context, rootId) {
+    if (!rootId) return [];
+    const items = [];
+    for (const { comment } of context.items.values()) {
+      if (comment.rootId === rootId) items.push(comment);
+    }
+    return items;
+  }
+
+  function recordScope(context, selected, scope, descendants) {
+    if (scope === 'single') return { comments: [selected], gap: false };
+    const items = floorItems(context, selected.rootId);
+    if (scope === 'floor') {
+      return { comments: items.length ? [...items.filter((c) => c.level === 'root'), ...items.filter((c) => c.level === 'reply')] : [selected],
+        gap: !items.some((c) => c.level === 'root') };
+    }
+    const byId = new Map(items.filter((c) => c.id).map((c) => [c.id, c]));
+    const cyclic = new Set();
+    const visited = new Set();
+    for (const item of byId.values()) {
+      const path = new Set();
+      let current = item;
+      while (current && !visited.has(current.id)) {
+        if (path.has(current.id)) {
+          let member = current;
+          do {
+            cyclic.add(member.id);
+            member = byId.get(member.parentId);
+          } while (member !== current);
+          break;
+        }
+        path.add(current.id);
+        current = byId.get(current.parentId);
+      }
+      for (const id of path) visited.add(id);
+    }
+    const children = new Map();
+    for (const item of items) {
+      if (cyclic.has(item.id) || !byId.has(item.parentId)) continue;
+      if (!children.has(item.parentId)) children.set(item.parentId, []);
+      children.get(item.parentId).push(item);
+    }
+    const chain = [selected];
+    const seenIds = new Set([selected.key]);
+    let ancestor = selected;
+    let gap = false;
+    while (ancestor.level !== 'root') {
+      const parent = cyclic.has(ancestor.id) ? null : byId.get(ancestor.parentId);
+      if (!parent || seenIds.has(parent.key)) {
+        gap = true;
+        break;
+      }
+      chain.unshift(parent);
+      seenIds.add(parent.key);
+      ancestor = parent;
+    }
+    if (descendants && selected.id) {
+      const queue = [...(children.get(selected.id) || [])];
+      for (let i = 0; i < queue.length; i++) {
+        const item = queue[i];
+        if (seenIds.has(item.key)) {
+          gap = true;
+          continue;
+        }
+        chain.push(item);
+        seenIds.add(item.key);
+        if (item.id) queue.push(...(children.get(item.id) || []));
+      }
+    }
+    return { comments: chain, gap };
+  }
+
+  function scopeCoverage(context, rootId = null) {
+    let roots = 0;
+    let replies = 0;
+    const byRoot = new Map();
+    for (const { comment } of context.items.values()) {
+      if (rootId && rootId !== comment.rootId) continue;
+      if (comment.level === 'root') roots++;
+      else {
+        replies++;
+        if (comment.id) byRoot.set(comment.rootId, (byRoot.get(comment.rootId) ?? 0) + 1);
+      }
+    }
+    let incomplete = 0;
+    let unknown = 0;
+    for (const [id, total] of context.caps) {
+      if (rootId && id !== rootId) continue;
+      if ((byRoot.get(id) ?? 0) < total) incomplete++;
+    }
+    if (rootId && !context.caps.has(rootId)) unknown++;
+    return { roots, replies, incomplete, unknown, evicted: context.evicted,
+      expected: rootId ? context.caps.get(rootId) ?? null : null };
+  }
+
+  function commentAuthors(context) {
+    const authors = new Map();
+    for (const { comment: { author } } of context.items.values()) {
+      if (!author.uid && !author.nickname) continue;
+      const key = author.uid ? `uid:${author.uid}` : `name:${normalizeSearch(author.nickname)}`;
+      if (!authors.has(key)) authors.set(key, { ...author, names: new Set() });
+      if (author.nickname) authors.get(key).names.add(author.nickname);
+    }
+    return authors;
+  }
+
+  function locateComment(context, item) {
+    refreshCommentTools();
+    const host = [...commentContexts].find(([, candidate]) => candidate === context)?.[0];
+    if (!host || !item.id) return false;
+    for (const thread of host.shadowRoot?.querySelectorAll('bili-comment-thread-renderer') || []) {
+      const root = thread.shadowRoot;
+      const top = root?.querySelector('bili-comment-renderer#comment, bili-comment-renderer');
+      const replies = root?.querySelector('bili-comment-replies-renderer');
+      const pool = item.level === 'root' ? [top] : replies?.shadowRoot?.querySelectorAll('bili-comment-reply-renderer, bili-comment-renderer') || [];
+      for (const el of pool) {
+        if (!el?.isConnected || !el.getClientRects().length) continue;
+        const id = directCommentId(itemPayload(el)) || (el === top && directCommentId(itemPayload(thread))) || digits(el.getAttribute('data-rpid'));
+        if (id !== item.id) continue;
+        commentToolsDialog?.close();
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        el.animate([{ outline: '2px solid #00aeec' }, { outline: '2px solid transparent' }], { duration: 1800 });
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const scopeTitle = { single: '单条评论', floor: '整楼', chain: '回复链' };
+  const storedMethod = () => typeof GM_setValue === 'function' && typeof GM_getValue === 'function'
+    && typeof GM_listValues === 'function' && typeof GM_deleteValue === 'function';
+  let recordWrite = Promise.resolve();
+
+  function validRecord(value, id) {
+    return value && value.schemaVersion === 1 && value.id === id && typeof value.title === 'string'
+      && Object.hasOwn(scopeTitle, value.scope) && typeof value.savedAt === 'string' && Number.isFinite(Date.parse(value.savedAt))
+      && Array.isArray(value.comments) && value.comments.length > 0
+      && value.comments.every((item) => item && typeof item.text === 'string' && item.author && typeof item.author.nickname === 'string');
+  }
+
+  async function listCommentRecords() {
+    if (!storedMethod()) throw new Error('当前脚本管理器未提供完整的记录存储接口');
+    const keys = (await GM_listValues()).filter((key) => /^BCE_RECORD_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(key));
+    const entries = await Promise.all(keys.map(async (key) => {
+      const id = key.slice(RECORD_PREFIX.length);
+      const value = await GM_getValue(key, null);
+      const title = await GM_getValue(RECORD_META_PREFIX + id, null);
+      return { id, value, title: typeof title === 'string' ? title : null };
+    }));
+    let bytes = 0;
+    let invalid = 0;
+    const records = [];
+    for (const { value, id, title } of entries) {
+      bytes += byteSize(value ?? null) + byteSize(title);
+      if (validRecord(value, id)) records.push({ ...value, title: title ?? value.title });
+      else invalid++;
+    }
+    records.sort((a, b) => b.savedAt.localeCompare(a.savedAt));
+    return { records, bytes, invalid, count: keys.length };
+  }
+
+  function saveCommentRecord(snapshot) {
+    const operation = recordWrite.then(async () => {
+      const library = await listCommentRecords();
+      if (library.count >= RECORD_LIMIT || library.bytes + byteSize(snapshot) > RECORD_BYTES) {
+        throw new Error('达到记录库容量限制，请先导出或删除不需要的旧记录');
+      }
+      await GM_setValue(RECORD_PREFIX + snapshot.id, snapshot);
+    });
+    recordWrite = operation.catch(() => {});
+    return operation;
+  }
+
+  function makeCommentRecord(context, selected, scope, descendants, title) {
+    const { comments, gap } = recordScope(context, selected, scope, descendants);
+    const coverage = scopeCoverage(context, selected.rootId);
+    return {
+      schemaVersion: 1, id: crypto.randomUUID(), title, scope, includeDescendants: scope === 'chain' && descendants,
+      savedAt: new Date().toISOString(), source: { type: context.type, url: context.source },
+      coverage: { ...coverage, gap, unknownRelations: scope === 'chain' && floorItems(context, selected.rootId)
+        .some((item) => item.level === 'reply' && !item.parentId) },
+      comments: comments.map(({ key, id, rootId, parentId, level, text, author, publishedAt, observedAt }) => ({
+        key, id, rootId, parentId, level, text, author: { ...author }, publishedAt, observedAt,
+      })),
+    };
+  }
+
+  function recordExport(records, redact) {
+    return {
+      schemaVersion: 1,
+      records: records.map((record) => redact ? {
+        ...record, comments: record.comments.map(({ author, ...item }) => ({ ...item, author: { uid: null, nickname: '' } })),
+      } : record),
+    };
+  }
+
+  function downloadCommentRecords(records, redact) {
+    const content = JSON.stringify(recordExport(records, redact), null, 2);
+    const url = URL.createObjectURL(new Blob([content], { type: 'application/json;charset=utf-8' }));
+    const anchor = node('a');
+    anchor.href = url;
+    anchor.download = 'bilibili-comment-records.json';
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  // ============================================================
+  // 评论工具界面：站点与用户提供的内容始终通过文本节点渲染
+  // ============================================================
+  function node(tag, text, parent) {
+    const element = document.createElement(tag);
+    if (text != null) element.textContent = text;
+    if (parent) parent.append(element);
+    return element;
+  }
+
+  function toolButton(parent, text, action) {
+    const button = node('button', text, parent);
+    button.type = 'button';
+    button.addEventListener('click', action);
+    return button;
+  }
+
+  function toolDialog(title, markup) {
+    return openDialog(title, `<form method="dialog" style="text-align:right"><button type="submit">关闭</button></form>${markup}`);
+  }
+
+  function coverageText(coverage, forRecord = false) {
+    const { roots, replies, incomplete, unknown, expected, evicted, gap, unknownRelations } = coverage;
+    const counts = `已读 ${roots} 条顶层评论、${replies} 条回复。`;
+    const unresolved = forRecord && expected !== null ? `原站此楼显示 ${expected} 条回复。`
+      : forRecord && unknown ? '原站此楼回复总数未知。' : '';
+    return counts + unresolved + (incomplete ? `已知 ${incomplete} 个楼仍有未读回复。` : '')
+      + (forRecord ? '' : '全部评论数未知。') + (gap ? '回复链或顶层有缺失，无法确认完整性。' : '')
+      + (unknownRelations ? '同楼存在直接回复关系未知的评论。' : '')
+      + (evicted ? '缓存已满，部分此前读取的评论已移出。' : '');
+  }
+
+  function commentCaption(item) {
+    const name = item.author.nickname || (item.author.uid ? `UID ${item.author.uid}` : '未知作者');
+    return [name, item.level === 'root' ? '顶层' : '回复', item.publishedAt && new Date(item.publishedAt).toLocaleString()].filter(Boolean).join(' · ');
+  }
+
+  function appendSnippet(parent, text, terms) {
+    const normalized = normalizeSearch(text);
+    const offsets = terms.map((term) => normalized.indexOf(term)).filter((offset) => offset >= 0);
+    const start = text.length === normalized.length && offsets.length ? Math.max(0, Math.min(...offsets) - 25) : 0;
+    const end = Math.min(text.length, start + 260);
+    if (start) parent.append('…');
+    if (normalized.length === text.length && terms.length) {
+      // 仅当原文切片能无歧义对应时高亮。
+      const spans = [];
+      for (const term of terms) {
+        let index = normalized.indexOf(term, start);
+        while (index >= 0 && index + term.length <= end) {
+          if (normalizeSearch(text.slice(index, index + term.length)) === term) spans.push([index, index + term.length]);
+          index = normalized.indexOf(term, index + Math.max(1, term.length));
+        }
+      }
+      let cursor = start;
+      for (const [begin, stop] of spans.sort((a, b) => a[0] - b[0] || b[1] - a[1])) {
+        if (begin < cursor) continue;
+        parent.append(text.slice(cursor, begin));
+        node('mark', text.slice(begin, stop), parent);
+        cursor = stop;
+      }
+      parent.append(text.slice(cursor, end));
     } else {
-      console.log(TAG, copied ? '诊断报告已复制到剪贴板' : '诊断报告');
+      parent.append(text.slice(start, end));
     }
-    console.log(TAG, '诊断报告内容:', text);
-    return text;
+    if (end < text.length) parent.append('…');
+  }
+
+  function showRecordPreview(context, item) {
+    const dialog = toolDialog('记录评论', `
+      <p><label>标题 <input name="recordTitle" maxlength="100"></label></p>
+      <p><label>范围 <select name="scope"><option value="single">单条评论</option><option value="floor">整楼（已读）</option>
+        <option value="chain">回复链（已确认）</option></select></label>
+        <label><input type="checkbox" name="descendants" checked> 包含已读后续回复</label></p>
+      <p data-summary></p><ol data-preview></ol>
+      <p><label><input type="checkbox" name="redact"> 导出时省略作者昵称和 UID</label></p>
+      <p>正文中的姓名、联系方式和 @ 提及仍保留，请在分享前检查。</p>
+      <p data-status role="status"></p><div data-actions></div>`);
+    const title = dialog.querySelector('[name="recordTitle"]');
+    const scope = dialog.querySelector('[name="scope"]');
+    const descendants = dialog.querySelector('[name="descendants"]');
+    const preview = dialog.querySelector('[data-preview]');
+    const status = dialog.querySelector('[data-status]');
+    const actions = dialog.querySelector('[data-actions]');
+    const redact = dialog.querySelector('[name="redact"]');
+    let truncated = true;
+    title.value = item.text.trim().replace(/\s+/g, ' ').slice(0, 60);
+    let snapshot;
+    const titledSnapshot = () => ({ ...snapshot, title: title.value.trim() || scopeTitle[snapshot.scope] });
+    function render() {
+      snapshot = makeCommentRecord(context, item, scope.value, descendants.checked, scopeTitle[scope.value]);
+      const { comments, coverage } = snapshot;
+      descendants.disabled = scope.value !== 'chain';
+      dialog.querySelector('[data-summary]').textContent = `将记录 ${comments.length} 条。` + (scope.value === 'single' ? '' : coverageText(coverage, true));
+      preview.replaceChildren();
+      for (const comment of comments.slice(0, truncated ? 20 : comments.length)) {
+        const li = node('li', null, preview);
+        node('strong', commentCaption(comment), li);
+        node('p', comment.text, li).style.whiteSpace = 'pre-wrap';
+      }
+      if (truncated && comments.length > 20) {
+        const more = node('li', null, preview);
+        toolButton(more, `预览其余 ${comments.length - 20} 条`, () => { truncated = false; render(); });
+      }
+    }
+    scope.addEventListener('change', () => { truncated = true; render(); });
+    descendants.addEventListener('change', render);
+    const saveButton = toolButton(actions, '保存到本地记录', async () => {
+      saveButton.disabled = true;
+      try {
+        await saveCommentRecord(titledSnapshot());
+        status.textContent = '已保存。';
+      } catch (e) {
+        status.textContent = `保存失败：${e.message || '管理器无法写入'}。仍可导出预览。`;
+        saveButton.disabled = false;
+      }
+    });
+    toolButton(actions, '导出 JSON', () => downloadCommentRecords([titledSnapshot()], redact.checked));
+    render();
+  }
+
+  function viewSavedCommentRecord(record, changed) {
+    const dialog = toolDialog('查看本地记录', `
+      <p><label>标题 <input maxlength="100"></label> <span data-rename></span></p>
+      <p data-summary></p><p data-source></p><ol data-comments></ol><div data-more></div><p role="status"></p>`);
+    const title = dialog.querySelector('input');
+    title.value = record.title;
+    const status = dialog.querySelector('[role="status"]');
+    toolButton(dialog.querySelector('[data-rename]'), '改标题', async () => {
+      try {
+        if (!await GM_getValue(RECORD_PREFIX + record.id, null)) throw new Error('记录已移除');
+        await GM_setValue(RECORD_META_PREFIX + record.id, title.value.trim() || scopeTitle[record.scope]);
+        status.textContent = '标题已修改。';
+        changed();
+      } catch {
+        status.textContent = '标题保存失败，请刷新后重试。';
+      }
+    });
+    dialog.querySelector('[data-summary]').textContent = `${scopeTitle[record.scope]} · ${record.comments.length} 条 · ${new Date(record.savedAt).toLocaleString()}。`
+      + (record.scope !== 'single' && record.coverage ? coverageText(record.coverage, true) : '');
+    const source = dialog.querySelector('[data-source]');
+    try {
+      const url = new URL(record.source?.url);
+      if (url.protocol === 'https:' && ['www.bilibili.com', 't.bilibili.com', 'space.bilibili.com'].includes(url.hostname)) {
+        const link = node('a', '打开来源页面', source);
+        link.href = url.href;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+      }
+    } catch {
+      source.textContent = '来源页面不可用。';
+    }
+    const list = dialog.querySelector('[data-comments]');
+    const moreContainer = dialog.querySelector('[data-more]');
+    let offset = 0;
+    function appendPage() {
+      for (const item of record.comments.slice(offset, offset + 30)) {
+        const li = node('li', null, list);
+        node('strong', commentCaption(item), li);
+        node('p', item.text, li).style.whiteSpace = 'pre-wrap';
+      }
+      offset += 30;
+      moreContainer.replaceChildren();
+      if (offset < record.comments.length) toolButton(moreContainer, '显示更多', appendPage);
+    }
+    appendPage();
+  }
+
+  function renderCommentLibrary(panel) {
+    panel.innerHTML = `<h3>本地记录</h3><p data-library-status role="status"></p>
+      <p><label><input data-library-redact type="checkbox"> 导出时省略作者昵称和 UID</label></p>
+      <p>正文中的个人信息不会自动移除。</p><div data-library-actions></div><ul data-library-list></ul>`;
+    const status = panel.querySelector('[data-library-status]');
+    const list = panel.querySelector('[data-library-list]');
+    const redact = panel.querySelector('[data-library-redact]');
+    let library = [];
+    const selections = new Set();
+    let refreshVersion = 0;
+    async function refresh() {
+      const version = ++refreshVersion;
+      const result = await listCommentRecords().catch((error) => ({ error }));
+      if (version !== refreshVersion || !status.isConnected) return;
+      if (result.error) {
+        list.replaceChildren();
+        library = [];
+        status.textContent = `无法读取记录库：${result.error.message || '管理器读取出错'}。可在保存预览中直接导出。`;
+        return;
+      }
+      const { records, count, invalid, bytes } = result;
+      library = records;
+      status.textContent = `可读记录 ${records.length} 项；占用 ${count}/${RECORD_LIMIT} 项，约 ${Math.ceil(bytes / 1024)}/${RECORD_BYTES / 1024} KiB。`
+        + (invalid ? ` ${invalid} 项格式不支持或已损坏，未展示。` : '');
+      list.replaceChildren();
+      for (const record of records) {
+        const li = node('li', null, list);
+        const check = node('input', null, li);
+        check.type = 'checkbox';
+        check.setAttribute('aria-label', `选择 ${record.title}`);
+        check.checked = selections.has(record.id);
+        check.addEventListener('change', () => check.checked ? selections.add(record.id) : selections.delete(record.id));
+        li.append(` ${record.title} · ${scopeTitle[record.scope]} · ${record.comments.length} 条 · ${new Date(record.savedAt).toLocaleString()} `);
+        toolButton(li, '查看', () => viewSavedCommentRecord(record, refresh));
+        toolButton(li, '导出', () => downloadCommentRecords([record], redact.checked));
+        toolButton(li, '删除', async () => {
+          if (!window.confirm(`删除本地记录「${record.title}」？`)) return;
+          try {
+            await GM_deleteValue(RECORD_PREFIX + record.id);
+            await GM_deleteValue(RECORD_META_PREFIX + record.id);
+            selections.delete(record.id);
+            refresh();
+          } catch {
+            status.textContent = '删除失败，请刷新记录库。';
+          }
+        });
+      }
+    }
+    const actions = panel.querySelector('[data-library-actions]');
+    toolButton(actions, '刷新记录库', refresh);
+    toolButton(actions, '导出所选记录', () => {
+      const chosen = library.filter((record) => selections.has(record.id));
+      if (chosen.length) downloadCommentRecords(chosen, redact.checked);
+      else status.textContent = '请先勾选要导出的记录。';
+    });
+    refresh();
+    return refresh;
+  }
+
+  function showCommentTools() {
+    if (commentToolsDialog?.open) return;
+    refreshCommentTools();
+    const dialog = toolDialog('评论工具', `
+      <nav aria-label="评论工具"><button type="button" data-search-tab>搜索</button> <button type="button" data-library-tab>本地记录</button></nav>
+      <section data-search>
+        <p><label>评论区 <select name="host"></select></label></p>
+        <p data-coverage role="status"></p>
+        <p><label>关键词 <input type="search" name="query" maxlength="300" placeholder='例如：画质 "很清楚"'></label></p>
+        <p><label>范围 <select name="level"><option value="all">全部</option><option value="root">顶层</option><option value="reply">回复</option></select></label>
+          <label>作者 <select name="author"><option value="any">所有作者</option><option value="up">本页 UP 主</option>
+          <option value="uid">指定 UID</option><option value="nickname">按昵称选择</option></select></label></p>
+        <p data-uid hidden><label>UID 或个人空间链接 <input name="uid" maxlength="200"></label></p>
+        <p data-nickname hidden><label>查找昵称 <input name="nickname" maxlength="100"></label>
+          <label>候选 <select name="candidate"></select></label></p>
+        <p data-result-status role="status"></p><div data-results></div><div data-pages></div>
+      </section>
+      <section data-library hidden></section>`);
+    commentToolsDialog = dialog;
+    const search = dialog.querySelector('[data-search]');
+    const libraryPanel = dialog.querySelector('[data-library]');
+    const hostSelect = search.querySelector('[name="host"]');
+    const query = search.querySelector('[name="query"]');
+    const level = search.querySelector('[name="level"]');
+    const author = search.querySelector('[name="author"]');
+    const uid = search.querySelector('[name="uid"]');
+    const nickname = search.querySelector('[name="nickname"]');
+    const candidate = search.querySelector('[name="candidate"]');
+    const coverage = search.querySelector('[data-coverage]');
+    const status = search.querySelector('[data-result-status]');
+    const resultList = search.querySelector('[data-results]');
+    const pages = search.querySelector('[data-pages]');
+    let selected = null;
+    let contexts = [];
+    let lastVersion = -1;
+    let page = 0;
+    let browse = false;
+    let debounce = 0;
+    let refreshLibrary;
+    const pageSize = 20;
+
+    function changeTab(isLibrary) {
+      search.hidden = isLibrary;
+      libraryPanel.hidden = !isLibrary;
+      dialog.querySelector('[data-search-tab]').setAttribute('aria-pressed', String(!isLibrary));
+      dialog.querySelector('[data-library-tab]').setAttribute('aria-pressed', String(isLibrary));
+      if (isLibrary) {
+        if (refreshLibrary) refreshLibrary();
+        else refreshLibrary = renderCommentLibrary(libraryPanel);
+      } else {
+        render(true);
+        query.focus();
+      }
+    }
+
+    function render(force = false) {
+      if (search.hidden) return;
+      const next = [...commentContexts.values()];
+      const previous = selected;
+      if (contexts.length !== next.length || contexts.some((ctx, index) => ctx !== next[index])) {
+        contexts = next;
+        selected = contexts.includes(selected) ? selected : contexts[0] ?? null;
+        hostSelect.replaceChildren();
+        for (const [index, ctx] of contexts.entries()) {
+          const option = node('option', `评论区 ${index + 1}`, hostSelect);
+          option.value = String(index);
+          option.selected = ctx === selected;
+        }
+        hostSelect.disabled = contexts.length < 2;
+        force = true;
+      }
+      if (previous !== selected) {
+        nickname.value = '';
+        candidate.value = '';
+        page = 0;
+        browse = false;
+      }
+      if (!force && lastVersion === (selected?.version ?? -1)) return;
+      lastVersion = selected?.version ?? -1;
+      resultList.replaceChildren();
+      pages.replaceChildren();
+      coverage.textContent = selected ? coverageText(scopeCoverage(selected))
+        : '暂未找到已确认的评论区。可滚到评论区或打开动态弹层。';
+      search.querySelector('[data-uid]').hidden = author.value !== 'uid';
+      search.querySelector('[data-nickname]').hidden = author.value !== 'nickname';
+      if (!selected || !selected.hasShadow) {
+        status.textContent = selected ? '评论区结构暂不可读取。' : '';
+        return;
+      }
+      const terms = searchTerms(query.value);
+      let filter = null;
+      if (terms === null) {
+        status.textContent = '短语缺少闭合的英文双引号。';
+        return;
+      }
+      if (author.value === 'up') {
+        if (!selected.uploader) {
+          status.textContent = '无法识别当前内容的 UP 主 UID，可改用指定 UID 或昵称。';
+          return;
+        }
+        filter = { uid: selected.uploader };
+      } else if (author.value === 'uid') {
+        const value = parseUid(uid.value);
+        if (!value) {
+          status.textContent = '请输入纯数字 UID 或 B 站个人空间链接。';
+          return;
+        }
+        filter = { uid: value };
+      } else if (author.value === 'nickname') {
+        const value = candidate.value;
+        const authors = commentAuthors(selected);
+        candidate.replaceChildren(node('option', '选择一位已读作者'));
+        candidate.options[0].value = '';
+        const term = normalizeSearch(nickname.value.trim());
+        for (const [key, info] of authors) {
+          if (!term || ![...info.names].some((name) => normalizeSearch(name).includes(term))) continue;
+          const label = [...info.names].join(' / ') + (info.uid ? `（UID ${info.uid}）` : '（身份未确认，按昵称匹配）');
+          node('option', label, candidate).value = key;
+        }
+        candidate.value = value;
+        if (candidate.selectedIndex === -1) candidate.selectedIndex = 0;
+        const chosen = authors.get(candidate.value);
+        if (!chosen) {
+          status.textContent = term && candidate.options.length === 1 ? '已读范围内无匹配作者。' : '输入昵称，并从候选中选择一位作者。';
+          return;
+        }
+        filter = chosen.uid ? { uid: chosen.uid } : { nickname: normalizeSearch(chosen.nickname) };
+      }
+      if (author.value === 'any' && !terms.length && level.value === 'all' && !browse) {
+        status.textContent = '输入关键词，或选择作者、评论层级以浏览和保存已读内容。';
+        toolButton(pages, '浏览所有已读评论', () => {
+          browse = true;
+          render(true);
+        });
+        return;
+      }
+      renderResults(findComments(selected, terms, level.value, filter), terms, filter);
+    }
+
+    function renderResults(results, terms, filter) {
+      resultList.replaceChildren();
+      pages.replaceChildren();
+      const endpoint = Math.max(0, Math.ceil(results.length / pageSize) - 1);
+      page = Math.min(page, endpoint);
+      const start = page * pageSize;
+      const unknown = filter?.uid ? [...selected.items.values()].filter(({ comment }) => !comment.author.uid).length : 0;
+      status.textContent = (results.length ? `已读范围内 ${results.length} 条，显示 ${start + 1}–${Math.min(start + pageSize, results.length)}。`
+        : '已读取范围内无结果。') + (unknown ? ` ${unknown} 条评论的作者 UID 不可用。` : '');
+      const ctx = selected;
+      for (const item of results.slice(start, start + pageSize)) {
+        const card = node('article', null, resultList);
+        card.style.cssText = 'border-top:1px solid #ddd;padding:.75em 0;overflow-wrap:anywhere';
+        node('strong', commentCaption(item), card);
+        appendSnippet(node('p', null, card), item.text, terms);
+        if (item.level === 'reply') {
+          const root = ctx.items.get(item.rootId)?.comment;
+          node('small', root ? `所在楼：${root.text.slice(0, 90)}` : '顶层评论未读取', card);
+        }
+        const details = node('details', null, card);
+        node('summary', '查看全文与上下文', details);
+        node('p', item.text, details).style.whiteSpace = 'pre-wrap';
+        if (item.level === 'reply') details.addEventListener('toggle', () => {
+          if (!details.open || details.dataset.contextRead) return;
+          details.dataset.contextRead = 'yes';
+          const { comments, gap } = recordScope(ctx, item, 'chain', false);
+          for (const ancestor of comments.filter((parent) => parent !== item)) node('p', `${commentCaption(ancestor)}：${ancestor.text}`, details);
+          if (gap) node('p', '部分直接回复关系或上级评论未知。', details);
+        });
+        toolButton(card, '记录…', () => {
+          refreshCommentTools();
+          if ([...commentContexts.values()].includes(ctx)) showRecordPreview(ctx, item);
+          else status.textContent = '评论区已切换，无法记录旧查询。';
+        });
+        toolButton(card, '定位原文', () => {
+          if (!locateComment(ctx, item)) status.textContent = '当前无可定位元素，可能已翻页或移出页面。';
+        });
+      }
+      if (page > 0) toolButton(pages, '上一页', () => { page--; renderResults(results, terms, filter); });
+      if (page < endpoint) toolButton(pages, '下一页', () => { page++; renderResults(results, terms, filter); });
+    }
+
+    hostSelect.addEventListener('change', () => {
+      selected = contexts[Number(hostSelect.value)] ?? null;
+      candidate.value = '';
+      page = 0;
+      browse = false;
+      render(true);
+    });
+    for (const input of [query, uid, nickname]) input.addEventListener('input', () => {
+      page = 0;
+      browse = false;
+      clearTimeout(debounce);
+      debounce = setTimeout(() => render(true), 120);
+    });
+    for (const select of [level, author, candidate]) select.addEventListener('change', () => { page = 0; render(true); });
+    dialog.querySelector('[data-search-tab]').addEventListener('click', () => changeTab(false));
+    dialog.querySelector('[data-library-tab]').addEventListener('click', () => changeTab(true));
+    const onFocus = () => { if (!libraryPanel.hidden) refreshLibrary?.(); };
+    window.addEventListener('focus', onFocus);
+    dialog.addEventListener('close', () => {
+      clearTimeout(debounce);
+      commentToolsDialog = null;
+      updateCommentTools = null;
+      window.removeEventListener('focus', onFocus);
+    }, { once: true });
+    updateCommentTools = render;
+    changeTab(false);
   }
 
   // ============================================================
@@ -820,6 +2094,7 @@
     scrollKey = state.pageKey = pageKey();
     scrollDeadline = now() + CONFIG.scrollWindow;
     scheduleScan(0);
+    refreshCommentTools();
     maybeScrollToComments();
   }
 
