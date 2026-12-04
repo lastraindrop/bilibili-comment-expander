@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>本地记录 · B站评论一键展开</title>
+  <link rel="stylesheet" href="ui.css">
+</head>
+<body class="tools">
+  <header class="options-header">
+    <div class="options-header-inner">
+      <img src="icons/icon48.png" width="44" height="44" alt="">
+      <div>
+        <h1>本地记录</h1>
+        <p class="sub">评论快照保存在扩展自己的存储中 <span class="version" id="version"></span></p>
+      </div>
+    </div>
+  </header>
+
+  <main class="tools-main">
+    <section class="card draft-card" id="draft-panel" hidden>
+      <h2>待确认的当前预览</h2>
+      <p id="draft-summary" role="status"></p>
+      <ol class="draft-list" id="draft-comments"></ol>
+      <div class="toolbar">
+        <button type="button" class="btn btn-primary" id="save-draft">保存到本地记录</button>
+        <button type="button" class="btn" id="discard-draft">放弃这份预览</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="toolbar">
+        <label class="search-box">筛选 <input type="search" id="filter" maxlength="100" placeholder="标题、来源或正文"></label>
+        <select id="sort" aria-label="排序">
+          <option value="saved">按保存时间</option>
+          <option value="title">按标题</option>
+        </select>
+        <button type="button" class="btn" id="refresh">刷新</button>
+      </div>
+      <p class="status" id="status" role="status"></p>
+      <ul class="record-list" id="list"></ul>
+      <div class="broken" id="broken" hidden>
+        <p id="broken-text"></p>
+        <button type="button" class="btn" id="clean-broken">清理不可读条目…</button>
+      </div>
+    </section>
+  </main>
+
+  <footer class="options-footer">
+    <div class="options-footer-inner">
+      <label class="check-line">格式
+        <select id="format" aria-label="导出格式">
+          <option value="json">JSON</option>
+          <option value="markdown">Markdown</option>
+        </select>
+      </label>
+      <label class="check-line"><input type="checkbox" id="redact"> 导出时省略作者昵称和 UID</label>
+      <label class="check-line"><input type="checkbox" id="hide-source"> 导出时省略来源</label>
+      <button type="button" class="btn" id="export-selected">导出所选记录</button>
+      <button type="button" class="btn" id="select-all">全选当前列表</button>
+      <span class="save-status" id="footer-status" role="status" aria-live="polite"></span>
+    </div>
+  </footer>
+
+  <dialog id="detail-dialog" class="record-dialog">
+    <form method="dialog" class="dialog-bar"><button class="btn">关闭</button></form>
+    <h2 id="dialog-title"></h2>
+    <p class="status" id="dialog-meta"></p>
+    <p id="dialog-source"></p>
+    <ol id="dialog-comments"></ol>
+  </dialog>
+
+  <script src="records.js"></script>
+  <script src="ui.js"></script>
+  <script src="tools.js"></script>
+</body>
+</html>

@@ -9,14 +9,29 @@ const $ = (id) => document.getElementById(id);
 
 let tab = null; // 受支持的当前标签页；null 表示当前页面不适用
 let menus = null; // 页面登记的菜单命令；null 表示页面尚未连接
+let menuError = ''; // 连接失败的具体原因（未注入、未握手等）
+let connecting = false;
 let stored = {};
 let toastTimer = 0;
 
-// 清单里的匹配规则都是 *://主机/* 形态
-function matches(pattern, url) {
-  const host = /^\*:\/\/([^/]+)\/\*$/.exec(pattern)?.[1];
+const escapeRegExp = (value) => value.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+
+// 清单里的规则是完整路径模式；弹窗必须按同样规则判断，不能只看主机。
+function patternToRegExp(pattern) {
+  const match = /^(\*|https?):\/\/([^/]+)(\/.*)$/.exec(pattern);
+  if (!match) return null;
+  const [, scheme, host, path] = match;
+  const hostPattern = host.split('*').map(escapeRegExp).join('[^/]*');
+  const pathPattern = path.split('*').map(escapeRegExp).join('.*');
+  // 与 Chrome 匹配规则一致：未写端口时匹配任意端口
+  return new RegExp(`^${scheme === '*' ? 'https?' : scheme}://${hostPattern}(?::\\d+)?${pathPattern}$`);
+}
+
+const MATCHERS = MATCHES.map(patternToRegExp).filter(Boolean);
+function matchesAny(url) {
   try {
-    return !!host && new URL(url).hostname === host;
+    const href = new URL(url).href;
+    return MATCHERS.some((pattern) => pattern.test(href));
   } catch {
     return false;
   }
@@ -24,10 +39,14 @@ function matches(pattern, url) {
 
 const pageTypes = { video: '视频页', 'bangumi/play': '番剧页', 'medialist/play': '列表播放页', opus: '动态页' };
 function pageLabel(url) {
-  const { hostname, pathname } = new URL(url);
-  if (hostname === 't.bilibili.com') return '动态详情页';
-  if (hostname === 'space.bilibili.com') return '空间页';
-  return pageTypes[pathname.match(/\/(video|bangumi\/play|medialist\/play|opus)\//)?.[1]] || 'B 站页面';
+  try {
+    const { hostname, pathname } = new URL(url);
+    if (hostname === 't.bilibili.com') return '动态详情页';
+    if (hostname === 'space.bilibili.com') return '空间页';
+    return pageTypes[pathname.match(/\/(video|bangumi\/play|medialist\/play|opus)\//)?.[1]] || 'B 站页面';
+  } catch {
+    return 'B 站页面';
+  }
 }
 
 function toast(message) {
@@ -41,13 +60,15 @@ function toast(message) {
 const storedFlag = (item) => (typeof stored[item.key] === 'boolean' ? stored[item.key] : item.fallback);
 
 async function setStored(key, value) {
-  stored[key] = value;
-  render();
   try {
-    await chrome.storage.local.set({ [key]: value });
-  } catch {
-    toast('保存失败');
+    const response = await chrome.runtime.sendMessage({ type: 'BCE_PATCH_SETTINGS', patch: { [key]: value } });
+    if (!response?.ok) throw new Error(response?.error || '保存失败');
+    stored[key] = value;
+  } catch (e) {
+    toast(`保存失败：${e.message || '请重试'}`);
   }
+  render();
+  if (Array.isArray(menus)) await connect(tab);
 }
 
 // 在页面里执行一条菜单命令
@@ -61,6 +82,7 @@ async function runCommand(menuId, closes) {
   }
   if (!response?.ok) {
     toast('页面没有响应，请刷新后重试');
+    await connect(tab);
     return;
   }
   if (closes) {
@@ -96,7 +118,10 @@ function render() {
   const connected = Array.isArray(menus);
   $('status-dot').className = `dot ${connected ? 'on' : supported ? 'off' : ''}`;
   $('status-text').textContent = !supported ? '当前页面不受支持'
-    : connected ? `已连接 · ${pageLabel(tab.url)}` : '页面未连接，请刷新后重试';
+    : connected ? `已连接 · ${pageLabel(tab.url)}`
+    : connecting ? '正在连接…'
+    : menuError === 'not injected' ? '页面尚未注入脚本，请刷新后重试'
+    : '页面暂未连接，请刷新后重试';
 
   const byTitle = new Map((menus || []).map((menu) => [normalizeTitle(menu.title), menu]));
 
@@ -134,8 +159,16 @@ function render() {
   notice.hidden = supported && connected;
   if (!supported) {
     notice.textContent = '打开 B 站的视频、番剧或动态页面后，这里会显示该页面的开关和操作。上面的开关对之后打开的页面生效。';
-  } else if (!connected) {
-    notice.append(document.createTextNode('脚本还没有连接到这个页面。如果页面刚刚打开，或扩展刚更新过，请刷新后重试。'));
+  } else if (connecting) {
+    notice.textContent = '正在读取页面里的展开命令…';
+  } else if (menuError === 'not injected') {
+    notice.textContent = '这个页面还没有内容脚本。页面刚打开或扩展刚更新过时，刷新即可连接。';
+    const reload = node('button', 'link', '刷新页面');
+    reload.type = 'button';
+    reload.addEventListener('click', () => void chrome.tabs.reload(tab.id));
+    notice.append(' ', reload);
+  } else {
+    notice.append(document.createTextNode('脚本没有响应这个页面。请刷新重试；仍不连接时，先检查扩展是否已启用。'));
     const reload = node('button', 'link', '刷新页面');
     reload.type = 'button';
     reload.addEventListener('click', () => void chrome.tabs.reload(tab.id));
@@ -146,29 +179,68 @@ function render() {
 async function connect(target) {
   tab = target;
   menus = null;
+  menuError = '';
+  connecting = !!target;
+  render();
   if (tab) {
     try {
       const response = await chrome.tabs.sendMessage(tab.id, { type: 'BCE_MENUS' });
       // 隔离世界统一回复 { ok, payload } 或 { ok: false, error }
-      if (response?.ok && Array.isArray(response.payload.menus)) menus = response.payload.menus;
+      if (response?.ok && Array.isArray(response.payload?.menus)) menus = response.payload.menus;
+      else menuError = response?.error || 'not connected';
     } catch {
-      // 内容脚本尚未注入
+      menuError = 'not injected'; // 内容脚本尚未注入
     }
   }
+  connecting = false;
   render();
+  await loadDraftHint();
+}
+
+async function loadDraftHint() {
+  const panel = $('draft');
+  panel.hidden = true;
+  if (!tab) return;
+  try {
+    const response = await chrome.runtime.sendMessage({ type: 'BCE_CAPTURE_ACTIVE_DRAFT', tabId: tab.id });
+    if (!response?.ok || !response.payload?.record) return;
+    panel.hidden = false;
+    $('draft-title').textContent = `当前预览：${response.payload.record.title || '未命名记录'}（${response.payload.record.comments.length} 条）`;
+  } catch {
+    // 没有预览或页面不支持时保持隐藏
+  }
+}
+
+async function openTools() {
+  await chrome.tabs.create({ url: chrome.runtime.getURL('extension/tools.html') });
+  window.close();
+}
+
+async function saveDraft() {
+  try {
+    const response = await chrome.runtime.sendMessage({ type: 'BCE_CAPTURE_ACTIVE_DRAFT', tabId: tab?.id });
+    if (!response?.ok) throw new Error(response?.error || '没有可保存的预览');
+    await chrome.tabs.create({ url: response.payload.url });
+    window.close();
+  } catch (e) {
+    toast(e.message || '保存失败');
+  }
 }
 
 async function init() {
   $('version').textContent = `v${manifest.version}`;
   $('open-options').addEventListener('click', () => void chrome.runtime.openOptionsPage());
-  stored = await chrome.storage.local.get(null);
+  $('open-tools').addEventListener('click', () => void openTools());
+  $('save-draft').addEventListener('click', () => void saveDraft());
+  const settings = await chrome.runtime.sendMessage({ type: 'BCE_GET_SETTINGS' }).catch(() => null);
+  stored = settings?.ok ? settings.payload : {};
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
     for (const [key, { newValue }] of Object.entries(changes)) stored[key] = newValue;
     render();
   });
   const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
-  await connect(active && MATCHES.some((pattern) => matches(pattern, active.url)) ? active : null);
+  await connect(active && matchesAny(active.url) ? active : null);
 }
 
 init().catch((e) => {

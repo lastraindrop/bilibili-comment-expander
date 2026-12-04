@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站评论一键展开 (Bilibili Comment Expander)
 // @namespace    http://tampermonkey.net/
-// @version      2.3.0
+// @version      2.4.0
 // @description  就近展开 B 站楼中楼，搜索已读评论、查找作者并保存本地记录
 // @author       Sisyphus
 // @license      MIT
@@ -34,7 +34,7 @@
   'use strict';
 
   const TAG = '[B站评论展开]';
-  const VERSION = '2.3.0';
+  const VERSION = '2.4.0';
 
   // ============================================================
   // 配置
@@ -55,6 +55,7 @@
 
     scrollMaxTries: 3, // 自动滚动：每个页面最多尝试次数
     scrollWindow: 10000, // 自动滚动：仅在进入页面后的这段时间内尝试
+    transitionTimeout: 5000, // 站内切页后等待旧评论区退场的最长时间
   };
 
   const PRESETS = {
@@ -93,6 +94,8 @@
     stats: newStats(),
     previousStats: newStats(),
     errors: [], // 最近若干条脚本内部错误（用于诊断报告）
+    transition: null, // 站内切页后：旧宿主在退场前不接收新派发
+    retiredHosts: new Set(), // 新宿主已出现时，仍挂载的旧宿主不再参与派发
   };
 
   function loadBoolean(key, fallback) {
@@ -210,15 +213,17 @@
 
   function positionOf(el, cache, allowEmpty = false) {
     const rect = el.getBoundingClientRect();
-    if (!rect.width || (!allowEmpty && !rect.height)) return { zone: 'hidden', distance: Infinity };
+    if (!rect.width || (!allowEmpty && !rect.height)) return { zone: 'hidden', distance: Infinity, centerDistance: Infinity };
     const visibility = window.getComputedStyle(el).visibility;
-    if (visibility === 'hidden' || visibility === 'collapse') return { zone: 'hidden', distance: Infinity };
+    if (visibility === 'hidden' || visibility === 'collapse') return { zone: 'hidden', distance: Infinity, centerDistance: Infinity };
     const { top, bottom } = clippingBounds(composedParent(el), cache);
-    if (bottom <= top) return { zone: 'hidden', distance: Infinity };
+    if (bottom <= top) return { zone: 'hidden', distance: Infinity, centerDistance: Infinity };
     const distance = Math.max(top - rect.bottom, rect.top - bottom, 0);
+    // 可见楼层也按到有效视口中心的距离排序，避免贴边楼层仅因 DOM 顺序抢先。
+    const centerDistance = Math.abs((rect.top + rect.bottom - top - bottom) / 2);
     const margin = (bottom - top) * state.options.viewportMargin;
     const zone = rect.bottom > top && rect.top < bottom ? 'visible' : margin > 0 && distance <= margin ? 'near' : 'far';
-    return { zone, distance };
+    return { zone, distance, centerDistance };
   }
 
   const isNear = (zone) => zone === 'visible' || zone === 'near';
@@ -270,6 +275,7 @@
   const loginOf = (r) => r.user ? 'available' : r.user === null || r.user === false ? 'unavailable' : 'unknown';
 
   function changedReplies(r, before) {
+    if (!before) return false;
     return replyList(r).some((item, index) => {
       const id = replyId(item);
       return id !== null && id !== before[index];
@@ -277,8 +283,11 @@
   }
 
   function loadedFirstPage(r, st) {
-    return st.before && !r.showSpinner && (!Number(r.currentPage) || Number(r.currentPage) === 1)
-      && !viewMoreButton(r) && changedReplies(r, st.before);
+    if (!st.before || r.showSpinner || (Number(r.currentPage) && Number(r.currentPage) !== 1) || viewMoreButton(r)) return false;
+    // 列表引用换新、按钮消失且加载已结束：即使回复 ID 与预览相同，也可确认首包结束。
+    // 只有按钮消失而没有列表更新时，仍交给超时和「未知」路径，不单独据此判成功。
+    if (st.beforeList !== r.list && replyList(r).length) return true;
+    return changedReplies(r, st.before);
   }
 
   function fire(r, st, btn, t) {
@@ -287,6 +296,7 @@
     s.since = t;
     s.activity = activityEpoch;
     s.before = replyList(r).map(replyId);
+    s.beforeList = r.list;
     s.sawSpinner = false;
     s.error = false;
     const revision = ++s.revision;
@@ -363,11 +373,25 @@
   function scan() {
     syncLocation();
     const t = now();
+    if (state.transition && t - state.transition.at > CONFIG.transitionTimeout) state.transition = null;
     const hosts = new Set(getHosts());
+    for (const host of state.retiredHosts) if (!host.isConnected) state.retiredHosts.delete(host);
+    if (state.transition) {
+      const replaced = [...hosts].some((host) => !state.transition.oldHosts.has(host));
+      if (replaced) {
+        // 新宿主已经出现，仍挂载且身份未变的旧宿主直接退役，不再按超时恢复。
+        for (const host of state.transition.oldHosts) {
+          if (host.getAttribute('data-params') === state.transition.oldParams.get(host)) state.retiredHosts.add(host);
+        }
+      }
+    }
     const rows = [];
     for (const host of hosts) {
-      observeHost(host);
       const hostKey = host.getAttribute('data-params');
+      if (state.retiredHosts.has(host)) continue;
+      // 站内切页后旧评论区可能还会短暂挂载；在它退场或身份变化前不派发新任务。
+      if (state.transition?.oldHosts.has(host) && state.transition.oldParams.get(host) === hostKey) continue;
+      observeHost(host);
       const contentChanged = activeHosts.has(host) && activeHosts.get(host) !== hostKey;
       activeHosts.set(host, hostKey);
       for (const r of replyRenderers(host)) {
@@ -417,9 +441,11 @@
         scheduleScan(st.notBefore - t);
         continue;
       }
-      candidates.push({ r, st, btn, catchUp, distance: position.distance });
+      const zoneRank = position.zone === 'visible' ? 0 : position.zone === 'near' ? 1 : 2;
+      candidates.push({ r, st, btn, catchUp, zoneRank, centerDistance: position.centerDistance });
     }
-    candidates.sort((a, b) => Number(a.catchUp) - Number(b.catchUp) || a.distance - b.distance);
+    candidates.sort((a, b) => Number(a.catchUp) - Number(b.catchUp)
+      || a.zoneRank - b.zoneRank || a.centerDistance - b.centerDistance);
     const next = candidates[0];
     if (!next) return false;
     if (next.catchUp && activeCount()) return false;
@@ -457,7 +483,9 @@
         }
       }
     }
-    console.log(TAG, n ? `已重置 ${n} 个失败任务${isActive() ? '，符合条件时将重试' : '；当前已暂停'}` : '没有失败的任务');
+    const message = n ? `已重置 ${n} 个失败任务${isActive() ? '，符合条件时将重试' : '；当前已暂停'}` : '没有失败的任务';
+    console.log(TAG, message);
+    notify(message);
     scheduleScan(0);
     return n;
   }
@@ -561,13 +589,22 @@
         progress.manual = false;
         return;
       }
-      if (result === 'success' && Number(r.totalPage) === progress.total && absorbPage(progress, replyList(r), target)) {
-        refreshCommentTools();
-        if (target !== progress.total) return;
-        if (mergePages(r, progress)) {
-          progress.status = 'done';
-          state.stats.pagesMerged++;
+      if (result === 'success' && Number(r.totalPage) === progress.total) {
+        // 页码和新数组只能说明组件重绘；整页都是已收集的回复时，不能当作新页推进。
+        const page = replyList(r);
+        const fresh = page.map(replyId).filter((id) => id && !progress.items.has(id));
+        if (!fresh.length) {
+          progress.status = 'unknown';
           return;
+        }
+        if (absorbPage(progress, page, target)) {
+          refreshCommentTools();
+          if (target !== progress.total) return;
+          if (mergePages(r, progress)) {
+            progress.status = 'done';
+            state.stats.pagesMerged++;
+            return;
+          }
         }
       } else if (result === 'failed' && (Number(r.currentPage) === target || Number(r.currentPage) === progress.lastPage)) {
         // 已确认站点请求结束，而且列表仍是上一页；只需要恢复对应页码。
@@ -686,7 +723,9 @@
 
   function setupTriggers() {
     observer = new MutationObserver((records) => {
-      if (records.every(({ target }) => commentToolsDialog?.contains(target))) return;
+      // 自己的提示、快捷栏和评论工具面板不应触发扫描。
+      if (records.every(({ target }) => commentToolsDialog?.contains(target)
+        || shortcutBar?.contains(target) || notifyBox?.contains(target))) return;
       scheduleEventScan(CONFIG.scanIdle);
       scheduleCommentReading();
     });
@@ -777,7 +816,11 @@
     rstates = new WeakMap();
     seen = new WeakSet();
     inflight.clear();
+    const oldHosts = new Set(activeHosts.keys());
+    const oldParams = new Map(activeHosts);
     activeHosts.clear();
+    state.retiredHosts.clear();
+    state.transition = { oldHosts, oldParams, at: now() };
     registerMenus();
   }
 
@@ -847,6 +890,7 @@
     activityEpoch++;
     if (persist) save('BCE_ENABLED', value);
     console.log(TAG, value ? '已启用' : '已停用');
+    notify(value ? '自动展开已启用' : '自动展开已停用');
     registerMenus();
     scheduleScan(0);
   }
@@ -858,6 +902,7 @@
     if (value) resetPagePlans(['cancelled']);
     if (persist) save('BCE_ALL_PAGES', value);
     console.log(TAG, '加载全部页：', value);
+    notify(value ? '实验分页已开启；会发出较多请求' : '实验分页已关闭');
     registerMenus();
     scheduleScan(0);
   }
@@ -881,7 +926,10 @@
     if (!options.catchUp) seen = new WeakSet();
     state.options = options;
     if (pagingRequest && pagingRequest.progress.total > options.maxPages) activityEpoch++;
-    if (persist) save('BCE_OPTIONS', options);
+    if (persist) {
+      save('BCE_OPTIONS', options);
+      notify('展开设置已保存');
+    }
     resetPagePlans(['partial', 'cancelled']);
     scheduleScan(0);
   }
@@ -911,14 +959,7 @@
     setMenu('enable', `${mark(state.enabled)}自动展开楼中楼`, () => setEnabled(!state.enabled));
     setMenu('allPages', `${mark(state.loadAllPages)}加载楼中楼全部页（实验，请求较多）`, () => setLoadAllPages(!state.loadAllPages));
     setMenu('scroll', `${mark(state.autoScroll)}进入页面时唤醒未加载评论区`, () => setAutoScroll(!state.autoScroll));
-    setMenu('pause', canRenew && state.paused ? '继续本页自动处理' : '切换本页暂停状态', () => {
-      syncLocation();
-      state.paused = !state.paused;
-      activityEpoch++;
-      console.log(TAG, state.paused ? '本页已暂停' : '本页已恢复');
-      registerMenus();
-      scheduleScan(0);
-    });
+    setMenu('pause', canRenew && state.paused ? '继续本页自动处理' : '切换本页暂停状态', togglePaused);
     setMenu('settings', '⚙ 展开设置', showSettings);
     setMenu('commentTools', '💬 评论工具：搜索与本地记录', showCommentTools);
     setMenu('jump', '跳到当前评论区', () => {
@@ -930,7 +971,8 @@
     setMenu('scan', '🔄 本页立即检查一次', () => {
       syncLocation();
       scheduleScan(0);
-      console.log(TAG, isActive() ? '已安排本页立即检查，仍遵守限速与范围设置' : '当前已暂停；未安排新请求');
+      notify(isActive() ? '已安排本页立即检查，仍遵守限速与范围设置' : '当前已暂停；未安排新请求');
+      console.info(TAG, isActive() ? '已安排本页立即检查，仍遵守限速与范围设置' : '当前已暂停；未安排新请求');
     });
     setMenu('retry', '🔁 重试本页失败的楼层', retryFailed);
     setMenu('diag', '🔎 诊断评论区结构', diagnose);
@@ -954,35 +996,168 @@
   function queueVisibleThread() {
     syncLocation();
     if (!isActive()) {
+      notify('当前已暂停；未安排分页');
       console.info(TAG, '当前已暂停；未安排分页');
       return;
     }
     const layout = new WeakMap();
     const rows = [...getHosts()].flatMap((host) => [...replyRenderers(host)])
-      .filter((r) => r.showPagination && !r.showSpinner && loginOf(r) === 'available' && Number(r.currentPage) === 1
-        && positionOf(r, layout).zone === 'visible');
-    const centerDistance = (r) => {
-      const { top, bottom } = r.getBoundingClientRect();
-      return Math.abs((top + bottom - window.innerHeight) / 2);
-    };
-    const r = rows.sort((a, b) => centerDistance(a) - centerDistance(b))[0];
+      .map((row) => ({ row, position: positionOf(row, layout) }))
+      .filter(({ row, position }) => row.showPagination && !row.showSpinner && loginOf(row) === 'available'
+        && Number(row.currentPage) === 1 && position.zone === 'visible')
+      .sort((a, b) => a.position.centerDistance - b.position.centerDistance);
+    const r = rows[0]?.row;
     if (!r) {
+      notify('请先在视口内展开一楼，并让原生分页停在第 1 页');
       console.info(TAG, '请先在视口内展开一楼，并让原生分页停在第 1 页');
+      return;
+    }
+    queueThread(r);
+  }
+
+  /** 对用户明确指定的一楼安排后续分页；与菜单入口共用限速、预算和取消规则。 */
+  function queueThread(r) {
+    if (!r) return;
+    if (!r.showPagination || r.showSpinner) {
+      notify('请先展开本楼，让原生分页停在第 1 页');
+      console.info(TAG, '请先展开本楼，让原生分页停在第 1 页');
       return;
     }
     const st = rowState(r) || newRowState(r);
     if (pagingRequest?.r === r) {
+      notify('此楼正在加载分页');
       console.info(TAG, '此楼正在加载分页');
       return;
     }
     if (st.pages?.status === 'failed') state.stats.pagesFailed--;
     st.pages = makePagesProgress(r, true);
     if (st.pages.status !== 'idle') {
-      console.info(TAG, st.pages.status === 'partial' ? '超过页数或本页请求预算；已保留原生分页' : '无法确认分页结构；已保留原生分页');
+      const message = st.pages.status === 'partial' ? '超过页数或本页请求预算；已保留原生分页' : '无法确认分页结构；已保留原生分页';
+      notify(message);
+      console.info(TAG, message);
       return;
     }
-    console.info(TAG, `已安排视口中央附近一楼的后续 ${st.pages.total - 1} 页`);
+    notify(`已安排此楼的后续 ${st.pages.total - 1} 页`);
+    console.info(TAG, `已安排此楼的后续 ${st.pages.total - 1} 页`);
     scheduleScan(0);
+  }
+
+  function queueThreadById(rootId) {
+    if (!rootId) {
+      notify('无法确认楼层');
+      return;
+    }
+    for (const host of getHosts()) {
+      for (const r of replyRenderers(host)) {
+        if (digits(r.root) !== rootId) continue;
+        queueThread(r);
+        return;
+      }
+    }
+    notify('当前页面没有找到该楼层；可能已翻页或收起');
+  }
+
+  // ============================================================
+  // 页内提示与评论区快捷栏
+  // ============================================================
+  let notifyTimer = 0;
+  let notifyBox = null;
+  function notify(text, kind = 'info') {
+    if (!document.body || typeof document.createElement !== 'function') {
+      console.info(TAG, text);
+      return;
+    }
+    let box = notifyBox?.isConnected ? notifyBox : document.getElementById('bce-notice');
+    if (!box) {
+      box = document.createElement('div');
+      box.id = 'bce-notice';
+      box.setAttribute('role', 'status');
+      box.setAttribute('aria-live', 'polite');
+      box.style.cssText = 'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:2147483001;'
+        + 'max-width:min(90vw,32rem);padding:8px 14px;border-radius:999px;background:#18191c;color:#fff;'
+        + 'font:13px/1.5 system-ui;box-shadow:0 6px 20px rgba(0,0,0,.25);opacity:0;transition:opacity .15s;pointer-events:none';
+      document.body.append(box);
+    }
+    notifyBox = box;
+    box.textContent = text;
+    box.style.background = kind === 'error' ? '#b3261e' : kind === 'ok' ? '#1a7f4b' : '#18191c';
+    box.style.opacity = '1';
+    clearTimeout(notifyTimer);
+    notifyTimer = setTimeout(() => { box.style.opacity = '0'; }, 2200);
+  }
+
+  function togglePaused() {
+    syncLocation();
+    state.paused = !state.paused;
+    activityEpoch++;
+    notify(state.paused ? '本页已暂停；已发出的站点请求可能继续完成' : '本页已恢复自动处理');
+    registerMenus();
+    scheduleScan(0);
+    updateShortcutBar();
+  }
+
+  let shortcutBar = null;
+  let shortcutHidden = false;
+  function ensureShortcutBar() {
+    if (!document.body || typeof document.createElement !== 'function' || shortcutHidden) return null;
+    if (shortcutBar?.isConnected) return shortcutBar;
+    const bar = document.createElement('div');
+    bar.id = 'bce-shortcut';
+    bar.setAttribute('role', 'region');
+    bar.setAttribute('aria-label', 'B站评论工具');
+    bar.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483000;font:13px/1.4 system-ui;';
+    const shadow = bar.attachShadow({ mode: 'open' });
+    shadow.innerHTML = `<style>
+      .bar { display:flex; align-items:center; gap:6px; padding:6px; border-radius:10px;
+        background:rgba(24,25,28,.92); color:#fff; box-shadow:0 6px 20px rgba(0,0,0,.25); }
+      button { border:0; border-radius:6px; background:transparent; color:#fff; font:12px system-ui;
+        padding:5px 7px; cursor:pointer; }
+      button:hover { background:rgba(255,255,255,.16); }
+      [data-status] { color:#b8c0c8; font-size:11px; padding:0 4px; white-space:nowrap; }
+      [data-action="close"] { color:#b8c0c8; font-size:15px; padding:2px 6px; }
+    </style><div class="bar">
+      <button type="button" data-action="tools">评论工具</button>
+      <button type="button" data-action="up">只看 UP 主</button>
+      <button type="button" data-action="pause">暂停本页</button>
+      <span data-status></span>
+      <button type="button" data-action="close" aria-label="隐藏快捷栏">×</button>
+    </div>`;
+    shadow.addEventListener('click', (event) => {
+      const action = event.target?.closest?.('button')?.dataset?.action;
+      if (!action) return;
+      if (action === 'tools') openCommentSearch('');
+      else if (action === 'up') {
+        showCommentTools();
+        commentToolsApi?.up();
+      } else if (action === 'pause') togglePaused();
+      else if (action === 'close') {
+        shortcutHidden = true;
+        bar.remove();
+        shortcutBar = null;
+      }
+    });
+    document.body.append(bar);
+    shortcutBar = bar;
+    return bar;
+  }
+
+  function updateShortcutBar() {
+    if (!document.body || typeof document.createElement !== 'function') return;
+    const contexts = [...commentContexts.values()];
+    if (!contexts.length) {
+      if (shortcutBar) shortcutBar.hidden = true;
+      return;
+    }
+    const bar = ensureShortcutBar();
+    if (!bar) return;
+    bar.hidden = false;
+    const coverage = scopeCoverage(contexts[0]);
+    const status = bar.shadowRoot?.querySelector('[data-status]');
+    if (status) {
+      status.textContent = `已读 ${coverage.roots} 顶 / ${coverage.replies} 回 · 剩余 ${Math.max(0, budgetLeft())}`;
+    }
+    const pause = bar.shadowRoot?.querySelector('[data-action="pause"]');
+    if (pause) pause.textContent = state.paused ? '恢复本页' : '暂停本页';
   }
 
   function openDialog(title, markup) {
@@ -1184,6 +1359,7 @@
   let commentReadTimer = 0;
   let commentToolsDialog = null;
   let updateCommentTools = null;
+  let commentToolsApi = null; // 当前打开的面板：供扩展弹窗的搜索入口调用
   const byteSize = (value) => encoder.encode(JSON.stringify(value)).length;
   const plainText = (value) => typeof value === 'string' ? value : '';
   const normalizeSearch = (value) => value.normalize('NFKC').toLowerCase();
@@ -1216,6 +1392,19 @@
     url.hash = '';
     if (pageType() === 'video' && part && /^\d+$/.test(part)) url.searchParams.set('p', part);
     return url.href;
+  }
+
+  /** 来源链接是否能回到具体内容；空间弹层和列表播放可能只能回到宿主页。 */
+  function sourceExact(type, url) {
+    try {
+      const parsed = new URL(url);
+      if (type === 'video') return /\/video\/(?:BV|av)[\da-z]+/i.test(parsed.pathname);
+      if (type === 'bangumi/play') return /\/(?:ep|ss)\d+/i.test(parsed.pathname);
+      if (type === 'opus' || type === 'dynamic') return true;
+      return false;
+    } catch {
+      return false;
+    }
   }
 
   function videoPath(url) {
@@ -1279,7 +1468,7 @@
     }
     if (!context) {
       context = { source, identity, rawHost, type: pageType(), items: new Map(), caps: new Map(),
-        bytes: 0, evicted: false, uploader: null, thread: null, version: 0, hasShadow: false };
+        skippedKeys: new Set(), bytes: 0, evicted: false, uploader: null, thread: null, version: 0, hasShadow: false };
       commentContexts.set(host, context);
     }
     return context;
@@ -1304,7 +1493,7 @@
     return id === '0' ? null : id;
   }
 
-  function projectComment(data, element, isRoot, rootId) {
+  function projectComment(data, element, isRoot, rootId, sourceRank = 2) {
     const shadow = element?.shadowRoot;
     const body = shadow?.querySelector('#message, #content #message, bili-rich-text');
     const message = plainText(data?.content?.message) || plainText(body?.innerText ?? body?.textContent);
@@ -1325,22 +1514,41 @@
       parentId, level: isRoot ? 'root' : 'reply', text: message,
       author: { uid: uid && uid !== '0' ? uid : null, nickname },
       publishedAt: Number.isFinite(seconds) && seconds > 0 && seconds < 8.64e12 ? new Date(seconds * 1000).toISOString() : null,
+      sourceRank, // 2＝当前页/渲染条目，1＝楼层预览；不写入记录快照
     };
   }
 
   function putComment(context, item) {
     const old = context.items.get(item.key);
+    if (!old && (context.items.size >= COMMENT_LIMIT || context.bytes >= COMMENT_BYTES)) {
+      // 缓存满时，当前仍挂载但尚未建立索引的条目保持跳过；避免每轮插入后又被淘汰。
+      if (!context.skippedKeys.has(item.key)) {
+        context.skippedKeys.add(item.key);
+        context.version++;
+      }
+      return;
+    }
+    if (old) context.skippedKeys.delete(item.key);
     if (old) {
       const original = old.comment;
       if (original.level !== item.level || original.rootId !== item.rootId) return;
-      const relationConflict = old.relationConflict || !!(original.parentId && item.parentId && original.parentId !== item.parentId);
-      item.parentId = relationConflict ? null : item.parentId || original.parentId;
-      if (original.author.uid && item.author.uid && original.author.uid !== item.author.uid) item.author = original.author;
-      else {
+      // 预览不是新版本的证据：它只能补缺，不能覆盖已确认的当前页正文。
+      const keepOriginal = (original.sourceRank || 0) > (item.sourceRank || 0);
+      const relationConflict = old.relationConflict
+        || (!keepOriginal && !!(original.parentId && item.parentId && original.parentId !== item.parentId));
+      item.parentId = relationConflict ? null : keepOriginal ? original.parentId : item.parentId || original.parentId;
+      if (keepOriginal) {
+        item.text = original.text;
+        item.author = { ...original.author };
+        item.publishedAt = original.publishedAt;
+      } else if (original.author.uid && item.author.uid && original.author.uid !== item.author.uid) {
+        item.author = original.author;
+      } else {
         item.author.uid ||= original.author.uid;
         item.author.nickname ||= original.author.nickname;
       }
       item.publishedAt ||= original.publishedAt;
+      item.sourceRank = Math.max(original.sourceRank || 0, item.sourceRank || 0);
       item.observedAt = original.observedAt;
       if (JSON.stringify(item) === JSON.stringify(original) && relationConflict === old.relationConflict) return;
       context.bytes -= old.bytes;
@@ -1363,6 +1571,7 @@
     const threads = shadow.querySelectorAll('bili-comment-thread-renderer');
     context.thread = threads[0] ?? null;
     const live = new Set();
+    const observations = [];
     const caps = context.caps;
     for (const thread of threads) {
       const root = thread.shadowRoot;
@@ -1383,7 +1592,7 @@
       const top = projectComment(data, renderer, true, stableRoot);
       if (top) {
         live.add(top.key);
-        putComment(context, top);
+        observations.push(top);
       }
       const floor = top?.rootId || stableRoot;
       if (!floor) continue;
@@ -1398,33 +1607,60 @@
         const payload = itemPayload(element);
         const rootId = digits(payload?.root_str ?? payload?.root);
         if (rootId && rootId !== '0' && floor !== rootId) continue;
-        const item = projectComment(payload, element, false, floor);
+        const item = projectComment(payload, element, false, floor, 2);
         if (item) {
           live.add(item.key);
-          putComment(context, item);
+          observations.push(item);
         }
       }
-      const packages = [...(Array.isArray(data?.replies) ? data.replies : []), ...replyList(replies || {})];
-      for (const itemData of packages) {
+      // 同一轮里，当前页/渲染条目优先于楼层预览；预览只用于补缺。
+      const previewPackages = Array.isArray(data?.replies) ? data.replies : [];
+      const currentPackages = replyList(replies || {});
+      const packages = [
+        ...previewPackages.map((item) => ({ item, rank: 1 })),
+        ...currentPackages.map((item) => ({ item, rank: 2 })),
+      ];
+      for (const { item: itemData, rank } of packages) {
         const rootId = digits(itemData?.root_str ?? itemData?.root);
         if (rootId && rootId !== '0' && floor !== rootId) continue;
-        const item = projectComment(itemData, null, false, floor);
+        const item = projectComment(itemData, null, false, floor, rank);
         if (item) {
           live.add(item.key);
-          putComment(context, item);
+          observations.push(item);
         }
       }
     }
-    // 每次先淘汰已卸载、最早进入缓存的评论。
-    if (context.items.size > COMMENT_LIMIT || context.bytes > COMMENT_BYTES) {
-      const keys = [...context.items.keys()];
-      for (const key of [...keys.filter((key) => !live.has(key)), ...keys.filter((key) => live.has(key))]) {
-        context.bytes -= context.items.get(key).bytes;
+    // 先为这一轮的新条目腾出空间，避免每轮插入后又淘汰。
+    const incoming = new Set(observations.filter((item) => !context.items.has(item.key)).map((item) => item.key)).size;
+    if (context.items.size + incoming > COMMENT_LIMIT || context.bytes > COMMENT_BYTES * 0.9) {
+      for (const key of [...context.items.keys()]) {
+        if (live.has(key)) continue;
+        const entry = context.items.get(key);
+        context.bytes -= entry.bytes;
         context.items.delete(key);
+        context.skippedKeys.delete(key);
+        context.evicted = true;
+        context.version++;
+        if (context.items.size + incoming <= COMMENT_LIMIT && context.bytes <= COMMENT_BYTES * 0.9) break;
+      }
+    }
+    for (const item of observations) putComment(context, item);
+    // 当前仍挂载的条目超过上限时保留，只淘汰已卸载的旧内容。
+    if (context.items.size > COMMENT_LIMIT || context.bytes > COMMENT_BYTES) {
+      for (const key of [...context.items.keys()]) {
+        if (live.has(key)) continue;
+        const entry = context.items.get(key);
+        context.bytes -= entry.bytes;
+        context.items.delete(key);
+        context.skippedKeys.delete(key);
         context.evicted = true;
         context.version++;
         if (context.items.size <= COMMENT_LIMIT && context.bytes <= COMMENT_BYTES) break;
       }
+    }
+    // 当前内容本身没有超过上限时，下一次读取可以重新尝试此前跳过的条目。
+    if (live.size < COMMENT_LIMIT && context.items.size < COMMENT_LIMIT && context.bytes < COMMENT_BYTES) {
+      context.skippedKeys.clear();
     }
     if (caps.size > COMMENT_LIMIT) {
       for (const key of caps.keys()) {
@@ -1457,6 +1693,7 @@
         }
         readCommentHost(host, context);
       }
+      updateShortcutBar();
       updateCommentTools?.();
     } catch (e) {
       recordError('读取评论工具数据', e);
@@ -1585,6 +1822,7 @@
     }
     if (rootId && !context.caps.has(rootId)) unknown++;
     return { roots, replies, incomplete, unknown, evicted: context.evicted,
+      skipped: context.skippedKeys?.size ?? 0,
       expected: rootId ? context.caps.get(rootId) ?? null : null };
   }
 
@@ -1622,7 +1860,9 @@
   }
 
   const scopeTitle = { single: '单条评论', floor: '整楼', chain: '回复链' };
-  const storedMethod = () => typeof GM_setValue === 'function' && typeof GM_getValue === 'function'
+  // 浏览器扩展把记录保存在扩展自己的存储里；页面世界只负责生成预览。
+  const extensionMode = () => !!(window.BCE_EXTENSION && window.BCE_EXTENSION.version);
+  const storedMethod = () => !extensionMode() && typeof GM_setValue === 'function' && typeof GM_getValue === 'function'
     && typeof GM_listValues === 'function' && typeof GM_deleteValue === 'function';
   let recordWrite = Promise.resolve();
 
@@ -1638,20 +1878,56 @@
     const keys = (await GM_listValues()).filter((key) => /^BCE_RECORD_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(key));
     const entries = await Promise.all(keys.map(async (key) => {
       const id = key.slice(RECORD_PREFIX.length);
-      const value = await GM_getValue(key, null);
-      const title = await GM_getValue(RECORD_META_PREFIX + id, null);
-      return { id, value, title: typeof title === 'string' ? title : null };
+      let value = null;
+      let title = null;
+      let valueFailed = false;
+      let titleFailed = false;
+      try { value = await GM_getValue(key, null); } catch { valueFailed = true; }
+      try { title = await GM_getValue(RECORD_META_PREFIX + id, null); } catch { titleFailed = true; }
+      return { id, value, title: typeof title === 'string' ? title : null, valueFailed, titleFailed };
     }));
     let bytes = 0;
     let invalid = 0;
+    let unreadable = 0;
+    let titleErrors = 0;
     const records = [];
-    for (const { value, id, title } of entries) {
+    for (const { value, id, title, valueFailed, titleFailed } of entries) {
       bytes += byteSize(value ?? null) + byteSize(title);
-      if (validRecord(value, id)) records.push({ ...value, title: title ?? value.title });
-      else invalid++;
+      if (valueFailed) {
+        unreadable++;
+        continue;
+      }
+      if (validRecord(value, id)) {
+        // 标题读取失败时仍展示正文，标题回落到记录保存时的值。
+        if (titleFailed) titleErrors++;
+        records.push({ ...value, title: titleFailed ? value.title : title ?? value.title });
+      } else {
+        invalid++;
+      }
     }
     records.sort((a, b) => b.savedAt.localeCompare(a.savedAt));
-    return { records, bytes, invalid, count: keys.length };
+    return { records, bytes, invalid, unreadable, titleErrors, count: keys.length };
+  }
+
+  /** 删除格式不支持或已损坏的记录；读取失败的条目保留，避免误删。 */
+  async function deleteInvalidRecords() {
+    if (!storedMethod()) throw new Error('当前脚本管理器未提供完整的记录存储接口');
+    const keys = (await GM_listValues()).filter((key) => /^BCE_RECORD_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(key));
+    let removed = 0;
+    for (const key of keys) {
+      const id = key.slice(RECORD_PREFIX.length);
+      let value;
+      try { value = await GM_getValue(key, null); } catch { continue; }
+      if (validRecord(value, id)) continue;
+      try {
+        await GM_deleteValue(key);
+        await GM_deleteValue(RECORD_META_PREFIX + id);
+        removed++;
+      } catch {
+        // 删除失败时保留原条目，下一次再试。
+      }
+    }
+    return removed;
   }
 
   function saveCommentRecord(snapshot) {
@@ -1671,7 +1947,8 @@
     const coverage = scopeCoverage(context, selected.rootId);
     return {
       schemaVersion: 1, id: crypto.randomUUID(), title, scope, includeDescendants: scope === 'chain' && descendants,
-      savedAt: new Date().toISOString(), source: { type: context.type, url: context.source },
+      savedAt: new Date().toISOString(),
+      source: { type: context.type, url: context.source, exact: sourceExact(context.type, context.source) },
       coverage: { ...coverage, gap, unknownRelations: scope === 'chain' && floorItems(context, selected.rootId)
         .some((item) => item.level === 'reply' && !item.parentId) },
       comments: comments.map(({ key, id, rootId, parentId, level, text, author, publishedAt, observedAt }) => ({
@@ -1721,13 +1998,14 @@
   }
 
   function coverageText(coverage, forRecord = false) {
-    const { roots, replies, incomplete, unknown, expected, evicted, gap, unknownRelations } = coverage;
+    const { roots, replies, incomplete, unknown, expected, evicted, skipped, gap, unknownRelations } = coverage;
     const counts = `已读 ${roots} 条顶层评论、${replies} 条回复。`;
     const unresolved = forRecord && expected !== null ? `原站此楼显示 ${expected} 条回复。`
       : forRecord && unknown ? '原站此楼回复总数未知。' : '';
     return counts + unresolved + (incomplete ? `已知 ${incomplete} 个楼仍有未读回复。` : '')
       + (forRecord ? '' : '全部评论数未知。') + (gap ? '回复链或顶层有缺失，无法确认完整性。' : '')
       + (unknownRelations ? '同楼存在直接回复关系未知的评论。' : '')
+      + (skipped ? `另有 ${skipped} 条当前内容超过索引上限，未加入搜索。` : '')
       + (evicted ? '缓存已满，部分此前读取的评论已移出。' : '');
   }
 
@@ -1805,9 +2083,19 @@
     }
     scope.addEventListener('change', () => { truncated = true; render(); });
     descendants.addEventListener('change', render);
-    const saveButton = toolButton(actions, '保存到本地记录', async () => {
+    const saveButton = toolButton(actions, extensionMode() ? '在扩展中确认保存' : '保存到本地记录', async () => {
       saveButton.disabled = true;
       try {
+        if (extensionMode()) {
+          // 页面只把当前预览交给扩展；真正的持久化在扩展工作台里由用户确认。
+          const snapshot = titledSnapshot();
+          window.BCE_EXTENSION.preview = snapshot;
+          if (typeof window.BCE_EXTENSION.openSave !== 'function') throw new Error('扩展工作台未就绪');
+          status.textContent = '正在打开扩展工作台…';
+          await window.BCE_EXTENSION.openSave();
+          status.textContent = '已打开扩展工作台，请在那里检查并确认保存。';
+          return;
+        }
         await saveCommentRecord(titledSnapshot());
         status.textContent = '已保存。';
       } catch (e) {
@@ -1815,7 +2103,10 @@
         saveButton.disabled = false;
       }
     });
-    toolButton(actions, '导出 JSON', () => downloadCommentRecords([titledSnapshot()], redact.checked));
+    if (!extensionMode()) toolButton(actions, '导出 JSON', () => downloadCommentRecords([titledSnapshot()], redact.checked));
+    dialog.addEventListener('close', () => {
+      if (window.BCE_EXTENSION) window.BCE_EXTENSION.preview = null;
+    }, { once: true });
     render();
   }
 
@@ -1842,7 +2133,9 @@
     try {
       const url = new URL(record.source?.url);
       if (url.protocol === 'https:' && ['www.bilibili.com', 't.bilibili.com', 'space.bilibili.com'].includes(url.hostname)) {
-        const link = node('a', '打开来源页面', source);
+        const label = record.source?.type === 'space' ? '打开来源空间'
+          : record.source?.exact === false ? '打开来源页面（仅到宿主页）' : '打开来源页面';
+        const link = node('a', label, source);
         link.href = url.href;
         link.target = '_blank';
         link.rel = 'noopener noreferrer';
@@ -1867,11 +2160,22 @@
   }
 
   function renderCommentLibrary(panel) {
+    if (extensionMode()) {
+      // 扩展版把记录保存在扩展自己的界面里；页面只提供「记录…」预览。
+      panel.innerHTML = `<h3>本地记录</h3>
+        <p>扩展版把记录保存在扩展自己的存储中。搜索、预览和「记录…」仍可在页面里使用；查看、改名、删除和导出请在扩展工作台完成。</p>
+        <div data-library-actions></div>`;
+      toolButton(panel.querySelector('[data-library-actions]'), '打开扩展记录工作台', () => {
+        if (typeof window.BCE_EXTENSION?.openTools === 'function') window.BCE_EXTENSION.openTools();
+      });
+      return () => {};
+    }
     panel.innerHTML = `<h3>本地记录</h3><p data-library-status role="status"></p>
       <p><label><input data-library-redact type="checkbox"> 导出时省略作者昵称和 UID</label></p>
-      <p>正文中的个人信息不会自动移除。</p><div data-library-actions></div><ul data-library-list></ul>`;
+      <p>正文中的个人信息不会自动移除。</p><div data-library-actions></div><div data-library-repair></div><ul data-library-list></ul>`;
     const status = panel.querySelector('[data-library-status]');
     const list = panel.querySelector('[data-library-list]');
+    const repair = panel.querySelector('[data-library-repair]');
     const redact = panel.querySelector('[data-library-redact]');
     let library = [];
     const selections = new Set();
@@ -1880,16 +2184,34 @@
       const version = ++refreshVersion;
       const result = await listCommentRecords().catch((error) => ({ error }));
       if (version !== refreshVersion || !status.isConnected) return;
+      repair.replaceChildren();
       if (result.error) {
         list.replaceChildren();
         library = [];
         status.textContent = `无法读取记录库：${result.error.message || '管理器读取出错'}。可在保存预览中直接导出。`;
+        const retry = node('button', '重试', status);
+        retry.type = 'button';
+        retry.addEventListener('click', () => void refresh());
         return;
       }
-      const { records, count, invalid, bytes } = result;
+      const { records, count, invalid, unreadable, titleErrors, bytes } = result;
       library = records;
       status.textContent = `可读记录 ${records.length} 项；占用 ${count}/${RECORD_LIMIT} 项，约 ${Math.ceil(bytes / 1024)}/${RECORD_BYTES / 1024} KiB。`
-        + (invalid ? ` ${invalid} 项格式不支持或已损坏，未展示。` : '');
+        + (invalid ? ` ${invalid} 项格式不支持或已损坏，未展示。` : '')
+        + (unreadable ? ` ${unreadable} 项读取失败，未展示。` : '')
+        + (titleErrors ? ` ${titleErrors} 项标题读取失败，已使用原标题。` : '');
+      if (invalid) {
+        toolButton(repair, `清理 ${invalid} 项不可读记录…`, async () => {
+          if (!window.confirm(`删除 ${invalid} 项格式不支持或已损坏的记录？读取失败的条目会保留。`)) return;
+          try {
+            const removed = await deleteInvalidRecords();
+            await refresh();
+            status.textContent = `已清理 ${removed} 项不可读记录。`;
+          } catch (e) {
+            status.textContent = `清理失败：${e.message || '管理器无法写入'}。`;
+          }
+        });
+      }
       list.replaceChildren();
       for (const record of records) {
         const li = node('li', null, list);
@@ -2083,6 +2405,12 @@
           const root = ctx.items.get(item.rootId)?.comment;
           node('small', root ? `所在楼：${root.text.slice(0, 90)}` : '顶层评论未读取', card);
         }
+        const source = node('a', ctx.type === 'space' ? '来源空间'
+          : sourceExact(ctx.type, ctx.source) ? '来源页面' : '来源页面（仅到宿主页）', card);
+        source.href = ctx.source;
+        source.target = '_blank';
+        source.rel = 'noopener noreferrer';
+        source.style.cssText = 'display:inline-block;margin-top:4px;font-size:12px;color:#00aeec';
         const details = node('details', null, card);
         node('summary', '查看全文与上下文', details);
         node('p', item.text, details).style.whiteSpace = 'pre-wrap';
@@ -2100,6 +2428,20 @@
         });
         toolButton(card, '定位原文', () => {
           if (!locateComment(ctx, item)) status.textContent = '当前无可定位元素，可能已翻页或移出页面。';
+        });
+        if (item.rootId) {
+          toolButton(card, '加载本楼后续页', () => {
+            refreshCommentTools();
+            queueThreadById(item.rootId);
+          });
+        }
+        toolButton(card, '复制正文', async () => {
+          try {
+            await navigator.clipboard.writeText(item.text);
+            notify('已复制评论正文');
+          } catch {
+            notify('复制失败，请手动选择正文', 'error');
+          }
         });
       }
       if (page > 0) toolButton(pages, '上一页', () => { page--; renderResults(results, terms, filter); });
@@ -2127,11 +2469,51 @@
     dialog.addEventListener('close', () => {
       clearTimeout(debounce);
       commentToolsDialog = null;
+      commentToolsApi = null;
       updateCommentTools = null;
       window.removeEventListener('focus', onFocus);
     }, { once: true });
     updateCommentTools = render;
+    commentToolsApi = {
+      search(text) {
+        changeTab(false);
+        query.value = String(text || '').slice(0, 300);
+        page = 0;
+        browse = false;
+        render(true);
+      },
+      library() {
+        changeTab(true);
+      },
+      up() {
+        changeTab(false);
+        author.value = 'up';
+        render(true);
+      },
+    };
     changeTab(false);
+  }
+
+  // 扩展弹窗的页面入口：打开同一个面板，但由弹窗带入关键词或记录标签。
+  function openCommentSearch(text) {
+    showCommentTools();
+    commentToolsApi?.search(text);
+  }
+  function openCommentTools() {
+    showCommentTools();
+    commentToolsApi?.library();
+  }
+
+  // 扩展模式：让页面世界桥接可以打开同一个搜索／记录面板。
+  // 油猴模式没有 window.BCE_EXTENSION，保持菜单入口不变。
+  if (window.BCE_EXTENSION) {
+    window.BCE_EXTENSION.openSearch = openCommentSearch;
+    window.BCE_EXTENSION.openTools = openCommentTools;
+    // 只读诊断入口；不暴露可修改的实时状态对象。
+    window.BCE_EXTENSION.diagnostics = () => ({
+      enabled: state.enabled, paused: state.paused, stats: { ...state.stats },
+      pageKey: state.pageKey, errors: state.errors.length,
+    });
   }
 
   // ============================================================

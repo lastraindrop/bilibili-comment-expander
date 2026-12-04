@@ -151,6 +151,15 @@ class Browser {
     await this.cdp.send('Page.navigate', { url }, sessionId);
     return sessionId;
   }
+  // 附加到由扩展自己打开的标签页（例如「在扩展中确认保存」打开的记录工作台）
+  async attachByUrl(prefix) {
+    const { targetInfos } = await this.cdp.send('Target.getTargets');
+    const target = targetInfos.find((item) => item.url.startsWith(prefix));
+    if (!target) return null;
+    const { sessionId } = await this.cdp.send('Target.attachToTarget', { targetId: target.targetId, flatten: true });
+    await this.cdp.send('Runtime.enable', {}, sessionId);
+    return sessionId;
+  }
   evaluate(sessionId, expression, awaitPromise = false) {
     return evaluate(this.cdp, sessionId, expression, awaitPromise);
   }
@@ -159,6 +168,7 @@ class Browser {
     const info = await waitFor(() => this.evaluate(session, `new Promise((resolve) => chrome.developerPrivate.getExtensionsInfo(
       { includeDisabled: true, includeTerminated: true }, (list) => resolve(list.map((item) => ({
         id: item.id, name: item.name, state: item.state, errors: item.manifestErrors.map((e) => e.message),
+        runtimeErrors: (item.runtimeErrors || []).map((e) => e.message || String(e)),
         warnings: (item.installWarnings || []).map((e) => e.message) })))))`, true)
       .then((list) => list.find((item) => item.name.startsWith(name))), 8000, 'extension list');
     return info;
@@ -234,6 +244,13 @@ class Browser {
     const tabs = await waitFor(() => browser.evaluate(popup, "chrome.tabs.query({ url: 'http://127.0.0.1/*' }).then((list) => list.length ? list.map((t) => ({ id: t.id, url: t.url })) : null)", true), 8000, 'fixture tab');
     const tab = tabs[0];
     const menus = async () => browser.evaluate(popup, `chrome.tabs.sendMessage(${tab.id}, { type: 'BCE_MENUS' })`, true);
+
+    // 正常入口：弹窗自己从活动标签页识别路由，而不是由测试直接调用 connect()
+    await browser.cdp.send('Page.bringToFront', {}, page);
+    await browser.cdp.send('Page.reload', {}, popup);
+    const autoStatus = await waitFor(() => browser.evaluate(popup, "document.querySelector('#status-text').textContent.startsWith('已连接') ? document.querySelector('#status-text').textContent : null"), 6000, 'popup auto connect').catch(() => '');
+    check('弹窗按真实路由连接到详情页', autoStatus.startsWith('已连接'), autoStatus);
+
     const list = await menus();
     check('弹窗经隔离世界拿到了页面的菜单命令', list.ok && list.payload.menus.length === 13, `menus=${list.payload.menus?.length}`);
 
@@ -251,19 +268,25 @@ class Browser {
 
     // 持久化开关：弹窗写存储 → 页面里的脚本即时应用
     await browser.evaluate(popup, "document.querySelector('#switches .switch').click()");
-    const afterOff = await waitFor(async () => (await menus()).payload.menus.find((menu) => menu.title.includes('自动展开楼中楼'))?.title, 4000, 'menu after toggle');
+    const afterOff = await waitFor(async () => {
+      const title = (await menus()).payload.menus.find((menu) => menu.title.includes('自动展开楼中楼'))?.title;
+      return title?.startsWith('❌') ? title : null;
+    }, 4000, 'menu after toggle');
     check('弹窗关闭开关后页面即时停用自动展开', afterOff.startsWith('❌'), afterOff);
     const storedOff = await browser.evaluate(popup, "chrome.storage.local.get('BCE_ENABLED').then((d) => d.BCE_ENABLED)", true);
     check('开关写入了扩展存储', storedOff === false);
     await browser.evaluate(popup, "document.querySelector('#switches .switch').click()");
-    const afterOn = await waitFor(async () => (await menus()).payload.menus.find((menu) => menu.title.includes('自动展开楼中楼'))?.title, 4000, 'menu after toggle');
+    const afterOn = await waitFor(async () => {
+      const title = (await menus()).payload.menus.find((menu) => menu.title.includes('自动展开楼中楼'))?.title;
+      return title?.startsWith('✅') ? title : null;
+    }, 4000, 'menu after toggle');
     check('重新打开后页面恢复', afterOn.startsWith('✅'), afterOn);
 
-    // 页面内操作：打开评论工具并保存一条记录，经真实 window 消息写入真实的扩展存储
+    // 页面内操作：预览交给扩展工作台，由扩展页面确认保存。
     const toolsMenu = (await menus()).payload.menus.find((menu) => menu.title.includes('评论工具'));
     await browser.evaluate(popup, `chrome.tabs.sendMessage(${tab.id}, { type: 'BCE_RUN', menuId: ${JSON.stringify(toolsMenu.menuId)} })`, true);
     await sleep(300);
-    const saved = await browser.evaluate(page, `(async () => {
+    const preview = await browser.evaluate(page, `(async () => {
       const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       const pick = (root, text) => [...root.querySelectorAll('button')].find((b) => b.textContent === text);
       const tools = document.querySelector('dialog[open]');
@@ -272,12 +295,34 @@ class Browser {
       query.value = '画质'; query.dispatchEvent(new Event('input')); await wait(400);
       const hits = tools.querySelectorAll('article').length;
       pick(tools.querySelector('article'), '记录…').click();
-      const preview = [...document.querySelectorAll('dialog[open]')].at(-1);
-      pick(preview, '保存到本地记录').click(); await wait(900);
-      return { hits, status: preview.querySelector('[data-status]').textContent, marked: !!tools.querySelector('mark') };
+      const dialog = [...document.querySelectorAll('dialog[open]')].at(-1);
+      pick(dialog, '在扩展中确认保存').click();
+      return { hits, marked: !!tools.querySelector('mark'), status: dialog.querySelector('[data-status]').textContent };
     })()`, true);
-    const records = await browser.evaluate(popup, "chrome.storage.local.get(null).then((d) => Object.keys(d).filter((k) => k.startsWith('BCE_RECORD_')).length)", true);
-    check('页面内保存的记录写入了扩展存储', typeof saved === 'object' && saved.status === '已保存。' && records === 1, JSON.stringify(saved) + ` records=${records}`);
+    check('页面预览交给扩展工作台', typeof preview === 'object' && preview.hits >= 1 && preview.marked
+      && preview.status.includes('扩展工作台'), JSON.stringify(preview));
+    const toolsTab = await waitFor(() => browser.attachByUrl(`chrome-extension://${info.id}/extension/tools.html`), 6000, 'tools tab');
+    await waitFor(() => browser.evaluate(toolsTab, "document.querySelector('#draft-panel')?.hidden === false"), 6000, 'draft panel');
+    const saved = await browser.evaluate(toolsTab, `(async () => {
+      document.querySelector('#save-draft').click();
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      return { status: document.querySelector('#footer-status').textContent, count: document.querySelector('#status').textContent };
+    })()`, true);
+    const records = await browser.evaluate(popup, "chrome.storage.local.get(null).then((d) => Object.keys(d).filter((k) => /^BCE_RECORD_[0-9a-f-]{36}$/.test(k)).length)", true);
+    check('扩展工作台保存了记录', records === 1 && saved.status.includes('已保存'), JSON.stringify(saved) + ` records=${records}`);
+
+    // 记录库标签与 Markdown；快捷栏由页面的已读索引驱动。
+    const recordId = await browser.evaluate(toolsTab, "chrome.storage.local.get(null).then((d) => Object.keys(d).find((k) => /^BCE_RECORD_[0-9a-f-]{36}$/.test(k))?.slice(11))", true);
+    await browser.evaluate(toolsTab, `chrome.runtime.sendMessage({ type: 'BCE_RECORD_TAGS', id: ${JSON.stringify(recordId)}, tags: ['画质', '测试'] })`, true);
+    await waitFor(() => browser.evaluate(toolsTab, "document.querySelector('.record-tags')?.textContent.includes('画质')"), 4000, 'record tags');
+    const markdown = await browser.evaluate(toolsTab, 'RECORDS.toMarkdown(library.records, {})');
+    check('记录工作台显示标签并可生成 Markdown', markdown.includes('画质') && markdown.includes('测试'), markdown.slice(0, 120));
+    const bar = await waitFor(() => browser.evaluate(page, `(() => {
+      const bar = document.querySelector('#bce-shortcut');
+      const status = bar?.shadowRoot?.querySelector('[data-status]')?.textContent;
+      return status?.includes('已读') ? { status, pause: bar.shadowRoot.querySelector('[data-action=pause]').textContent } : null;
+    })()`), 5000, 'shortcut bar');
+    check('页面出现评论快捷栏', !!bar && bar.status.includes('已读') && bar.pause === '暂停本页', JSON.stringify(bar));
 
     // 选项页
     const options = await browser.open(`chrome-extension://${info.id}/extension/options.html`);
@@ -295,6 +340,20 @@ class Browser {
     })()`, true);
     const storedOptions = await browser.evaluate(popup, "chrome.storage.local.get('BCE_OPTIONS').then((d) => d.BCE_OPTIONS)", true);
     check('选项页保存了预设并写入扩展存储', savedOptions.preset === 'economy' && storedOptions?.preset === 'economy' && storedOptions.triggerGap === 1000, JSON.stringify(savedOptions));
+
+    // 另一个界面刚关闭自动展开，设置页只改页数；保存不能把开关改回开。
+    await browser.evaluate(popup, "chrome.runtime.sendMessage({ type: 'BCE_PATCH_SETTINGS', patch: { BCE_ENABLED: false } })", true);
+    await browser.cdp.send('Page.bringToFront', {}, options);
+    await sleep(200);
+    const perField = await browser.evaluate(options, `(async () => {
+      const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const pages = document.querySelector('#maxPages');
+      pages.value = '6'; pages.dispatchEvent(new Event('input', { bubbles: true })); await wait(100);
+      document.querySelector('[type=submit][form=form]').click(); await wait(700);
+      return { status: document.querySelector('#status').textContent };
+    })()`, true);
+    const after = await browser.evaluate(popup, "chrome.storage.local.get(['BCE_ENABLED','BCE_OPTIONS']).then((d) => ({ enabled: d.BCE_ENABLED, pages: d.BCE_OPTIONS.maxPages }))", true);
+    check('设置页只提交修改字段，不覆盖较新的全局关闭', after.enabled === false && after.pages === 6, JSON.stringify({ perField, after }));
 
     const pageErrors = browser.errors.get(page) || [];
     check('模拟页没有未捕获的脚本异常', pageErrors.length === 0, pageErrors.slice(0, 2).join(' | ').slice(0, 300));

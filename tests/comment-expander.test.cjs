@@ -9,9 +9,9 @@ const entry = '  function launch() {';
 assert.ok(source.includes(entry));
 const script = new vm.Script(source.replace(entry, `
   globalThis.api = { state, scan, scheduleScan, maybeDispatchPage, buildReport, registerMenus,
-    queueVisibleThread, trackManualInteraction, retryFailed, syncLocation, validateOptions,
+    queueVisibleThread, queueThreadById, queueThread, trackManualInteraction, retryFailed, syncLocation, validateOptions,
     refreshCommentTools, commentContexts, searchTerms, findComments, parseUid, commentAuthors,
-    recordScope, makeCommentRecord, saveCommentRecord, listCommentRecords, recordExport,
+    recordScope, makeCommentRecord, saveCommentRecord, listCommentRecords, deleteInvalidRecords, recordExport,
     watchStoredSettings, setEnabled, setOptions, OPTION_RANGES, DEFAULT_OPTIONS, PRESETS };
 ${entry}`));
 
@@ -32,6 +32,7 @@ function fixture(saved = {}, sharedRecords = new Map(), hooks = {}) {
     querySelectorAll: (selector) => selector === 'bili-comments' ? hosts : metadata };
   const window = { innerHeight: 900, innerWidth: 1200, getComputedStyle: (el) => el.style ?? {} };
   const host = {
+    isConnected: true,
     getAttribute: () => '{"oid":"private-host-id"}',
     shadowRoot: {
       querySelector: () => null,
@@ -44,7 +45,10 @@ function fixture(saved = {}, sharedRecords = new Map(), hooks = {}) {
     document, window, URL, URLSearchParams, location, TextEncoder, crypto: require('node:crypto').webcrypto,
     performance: { now: () => time },
     console: { log: (...args) => messages.push(args), info: (...args) => messages.push(args) },
-    GM_getValue: (key, fallback) => sharedRecords.get(key) ?? saved[key] ?? fallback,
+    GM_getValue: (key, fallback) => {
+      if (hooks.getError?.(key)) throw new Error('storage read failed');
+      return sharedRecords.get(key) ?? saved[key] ?? fallback;
+    },
     GM_setValue: (key, value) => { writes.push(key); sharedRecords.set(key, structuredClone(value)); },
     GM_listValues: () => [...sharedRecords.keys()],
     GM_deleteValue: (key) => sharedRecords.delete(key),
@@ -183,9 +187,45 @@ test('site navigation clears old row state but tracking rewrites preserve it', a
   assert.equal(f.calls.length, 1);
   assert.equal(f.api.state.rewrites, 1);
   f.location.href = 'https://www.bilibili.com/video/BVprivate?p=2';
+  // 真正的切页会换成新的评论对象；复用宿主但身份变化时才允许继续派发。
+  f.host.getAttribute = () => '{"oid":"private-host-id-2"}';
   f.api.scan();
   assert.equal(f.calls.length, 2);
   assert.equal(f.api.buildReport().sessionStats.expanded, 1);
+});
+
+test('navigation waits for the old comment host to leave before dispatching again', async () => {
+  const f = fixture();
+  const r = f.row('old');
+  f.api.scan();
+  r.finish();
+  await f.advance(500);
+  r.button = true;
+  f.location.href = 'https://www.bilibili.com/video/BVother';
+  f.api.scan();
+  assert.equal(f.calls.length, 1, '旧宿主在过渡期不接收新派发');
+  await f.advance(5600);
+  f.api.scan();
+  assert.equal(f.calls.length, 2, '超时后仍挂载的旧宿主可以恢复处理');
+});
+
+test('a still-mounted old host is retired once a new host appears', async () => {
+  const f = fixture();
+  const r = f.row('old');
+  f.api.scan();
+  r.finish();
+  await f.advance(500);
+  r.button = true;
+  f.location.href = 'https://www.bilibili.com/video/BVother';
+  f.hosts.push({
+    isConnected: true,
+    getAttribute: () => '{"oid":"new-content"}',
+    shadowRoot: { querySelector: () => null, querySelectorAll: () => [] },
+  });
+  f.api.scan();
+  await f.advance(5600);
+  f.api.scan();
+  assert.equal(f.calls.length, 1, '新宿主出现后旧宿主不会再被超时恢复');
 });
 
 test('reused reply renderer starts fresh when the root ID changes without navigation', async () => {
@@ -211,6 +251,14 @@ test('visible rows take priority and a zero margin excludes offscreen rows', asy
   assert.deepEqual(f.calls.map(({ name }) => name), ['visible']);
 });
 
+test('the visible row nearest the effective viewport center is dispatched first', () => {
+  const f = fixture();
+  f.row('edge', 0);
+  f.row('center', 400);
+  f.api.scan();
+  assert.equal(f.calls[0].name, 'center');
+});
+
 test('the effective viewport is clipped by an internal scroll container', () => {
   const f = fixture();
   f.api.state.options.viewportMargin = 0;
@@ -228,7 +276,7 @@ test('catch-up can be disabled and never expands a skipped row', async () => {
   for (const catchUp of [false, true]) {
     const f = fixture();
     f.api.state.options.catchUp = catchUp;
-    const a = f.row('first');
+    const a = f.row('first', 400);
     const b = f.row('visited', 100);
     f.row('skipped', 5000);
     f.api.scan();
@@ -314,6 +362,17 @@ test('single-thread paging shares the request gap and the in-flight limit', asyn
   assert.equal(f.api.state.stats.pagesMerged, 1);
 });
 
+test('a specific floor can be queued for pagination', async () => {
+  const f = fixture();
+  const r = readyPager(f, 2);
+  r.root = '4242';
+  f.api.queueThreadById('4242');
+  await f.advance(0);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].page, 2);
+  assert.equal(f.calls[0].name, 'pager');
+});
+
 test('paging rejects a different page and retains native controls', async () => {
   const f = fixture();
   const r = readyPager(f, 3);
@@ -396,6 +455,32 @@ test('merge write failure is recorded and leaves the original page accessible', 
   assert.equal(r.showPagination, true);
   assert.match(JSON.stringify(f.api.buildReport()), /合并分页/);
   assert.doesNotMatch(JSON.stringify(f.api.buildReport()), /private error detail/);
+});
+
+test('a repeated page does not merge or hide the native pager', async () => {
+  const f = fixture();
+  const r = readyPager(f, 2);
+  f.api.queueVisibleThread();
+  await f.advance(0);
+  // 第 2 页返回新数组，但内容仍是第 1 页的回复；不能据此推进页码。
+  r.list = [{ rpid_str: 'pager-preview' }];
+  r.currentPage = 2;
+  r.showSpinner = false;
+  await f.advance(150);
+  assert.equal(f.api.state.stats.pagesMerged, 0);
+  assert.equal(r.showPagination, true);
+  assert.equal(r.list.length, 1);
+});
+
+test('a first page with the same reply IDs as the preview is confirmed once', async () => {
+  const f = fixture();
+  const r = f.row('same');
+  f.api.scan();
+  r.list = [...r.list];
+  r.showSpinner = false;
+  await f.advance(300);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.api.state.stats.expanded, 1);
 });
 
 test('request budget includes initial expansion and suppresses pagination over the remaining budget', async () => {
@@ -501,6 +586,36 @@ test('in-place navigation waits for the new content and keeps matching tracking 
   assert.deepEqual(keys(f.api.findComments([...f.api.commentContexts.values()][0], [], 'all', null)), ['201']);
 });
 
+test('a stale floor preview cannot overwrite a current page reply after paging forward', () => {
+  const f = fixture({ BCE_ENABLED: false });
+  const r = f.row('floor');
+  r.topRenderer = { data: { ...payload(101, 'root'), replies: [payload(102, 'old preview', { root: '101' })] } };
+  r.list = [payload(102, 'new text', { root: '101' })];
+  f.api.refreshCommentTools();
+  const [context] = f.api.commentContexts.values();
+  assert.equal(context.items.get('102').comment.text, 'new text');
+  const version = context.version;
+  f.api.refreshCommentTools();
+  assert.equal(context.version, version, 'unchanged content must not bump the index version');
+  r.list = [payload(103, 'next page', { root: '101' })];
+  f.api.refreshCommentTools();
+  assert.equal(context.items.get('102').comment.text, 'new text', 'preview must not overwrite current text');
+});
+
+test('an unchanged oversized cache stays stable and reports skipped entries', () => {
+  const f = fixture({ BCE_ENABLED: false });
+  const r = f.row('large');
+  r.topRenderer = { data: payload(101, 'root') };
+  r.list = Array.from({ length: 5050 }, (_, index) => payload(index + 102, 'same', { root: '101' }));
+  f.api.refreshCommentTools();
+  const [context] = f.api.commentContexts.values();
+  const version = context.version;
+  f.api.refreshCommentTools();
+  assert.equal(context.items.size, 5000);
+  assert.equal(context.skippedKeys.size, 51);
+  assert.equal(context.version, version, 'a second unchanged scan must not churn the index');
+});
+
 test('records preserve a confirmed branch, distinguish missing parents, and redact only author fields', async () => {
   const shared = new Map();
   const f = fixture({}, shared);
@@ -566,6 +681,40 @@ test('corrupt storage entries are isolated and capacity errors preserve the orig
   assert.equal(library.records.length, 0);
   await assert.rejects(f.api.saveCommentRecord({ id: crypto.randomUUID() }), /容量/);
   assert.equal(shared.size, 200);
+});
+
+const storedRecord = (id, title) => ({
+  schemaVersion: 1, id, title, scope: 'single', savedAt: '2026-12-05T00:00:00.000Z',
+  source: { type: 'video', url: 'https://www.bilibili.com/video/BVtest' },
+  comments: [{ id: '1', text: '正文', author: { uid: '7', nickname: '作者' } }],
+});
+
+test('one unreadable record does not block the rest of the library', async () => {
+  const shared = new Map();
+  const goodId = '00000000-0000-0000-0000-000000000001';
+  const badId = '00000000-0000-0000-0000-000000000002';
+  shared.set(`BCE_RECORD_${goodId}`, storedRecord(goodId, '好记录'));
+  shared.set(`BCE_RECORD_${badId}`, storedRecord(badId, '坏记录'));
+  const f = fixture({}, shared, { getError: (key) => key.includes(badId) });
+  const library = await f.api.listCommentRecords();
+  assert.equal(library.records.length, 1);
+  assert.equal(library.records[0].id, goodId);
+  assert.equal(library.unreadable, 1);
+  assert.equal(library.invalid, 0);
+  await f.api.saveCommentRecord(storedRecord(crypto.randomUUID(), '新记录'));
+  assert.equal(shared.size, 3);
+});
+
+test('a failed title read still shows the saved title', async () => {
+  const shared = new Map();
+  const id = '00000000-0000-0000-0000-000000000003';
+  shared.set(`BCE_RECORD_${id}`, storedRecord(id, '保存时标题'));
+  const f = fixture({}, shared, { getError: (key) => key === `BCE_RECORD_TITLE_${id}` });
+  const library = await f.api.listCommentRecords();
+  assert.equal(library.records.length, 1);
+  assert.equal(library.records[0].title, '保存时标题');
+  assert.equal(library.titleErrors, 1);
+  assert.equal(library.unreadable, 0);
 });
 
 test('startup waits for an async storage hook and re-reads settings once it resolves', async () => {

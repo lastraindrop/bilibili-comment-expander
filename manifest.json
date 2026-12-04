@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "B站评论一键展开 (Bilibili Comment Expander)",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "就近展开 B 站楼中楼，搜索已读评论、查找作者并保存本地记录",
   "minimum_chrome_version": "111",
   "icons": {
@@ -18,16 +18,12 @@
     "page": "extension/options.html",
     "open_in_tab": true
   },
-  "permissions": ["storage", "clipboardWrite"],
+  "permissions": ["storage"],
+  "background": {
+    "service_worker": "extension/service-worker.js"
+  },
   "host_permissions": [
-    "*://www.bilibili.com/video/*",
-    "*://www.bilibili.com/*/video/*",
-    "*://www.bilibili.com/bangumi/play/*",
-    "*://www.bilibili.com/*/bangumi/play/*",
-    "*://www.bilibili.com/medialist/play/*",
-    "*://www.bilibili.com/*/medialist/play/*",
-    "*://www.bilibili.com/opus/*",
-    "*://www.bilibili.com/*/opus/*",
+    "*://www.bilibili.com/*",
     "*://t.bilibili.com/*",
     "*://space.bilibili.com/*"
   ],

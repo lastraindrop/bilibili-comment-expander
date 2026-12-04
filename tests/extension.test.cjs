@@ -23,7 +23,7 @@ const userscript = read('bilibili-comment-expander.user.js');
 function scriptFacts() {
   const titles = [];
   const context = vm.createContext({
-    console, TextEncoder, location: { href: 'https://www.bilibili.com/video/BVtest' }, titles,
+    console, TextEncoder, location: { href: 'https://www.bilibili.com/video/BVtest' }, titles, window: {},
     document: { readyState: 'loading', addEventListener() {} },
     GM_registerMenuCommand: (title) => (titles.push(title), String(titles.length)),
     GM_unregisterMenuCommand: () => {},
@@ -44,22 +44,24 @@ test('manifest mirrors the userscript header and references existing files', () 
   assert.equal(match.length, 10);
   assert.equal(manifest.version, userscript.match(/^\/\/ @version\s+(\S+)/m)[1]);
   for (const entry of manifest.content_scripts) assert.deepEqual(entry.matches, match);
-  assert.deepEqual([...manifest.host_permissions].sort(), [...match].sort());
+  // host_permissions 在 Chromium 中按主机生效，路径会被忽略；这里保留主机级范围。
+  assert.deepEqual([...manifest.host_permissions].sort(), ['*://space.bilibili.com/*', '*://t.bilibili.com/*', '*://www.bilibili.com/*']);
   // 脚本读取评论组件的实例属性，必须整体运行在页面世界，且桥接脚本先于它加载
   const main = manifest.content_scripts.find((entry) => entry.world === 'MAIN');
   assert.deepEqual(main.js, ['extension/main-bridge.js', 'bilibili-comment-expander.user.js']);
   assert.equal(main.all_frames, undefined, 'userscript declares @noframes');
   assert.equal(main.run_at, 'document_idle');
   assert.ok(manifest.content_scripts.some((entry) => entry.js.includes('extension/isolated-bridge.js')));
-  assert.ok(!('background' in manifest), 'no service worker is needed');
+  assert.equal(manifest.background?.service_worker, 'extension/service-worker.js');
   const files = [
     ...manifest.content_scripts.flatMap((entry) => entry.js),
     manifest.action.default_popup,
     manifest.options_ui.page,
+    manifest.background.service_worker,
     ...Object.values(manifest.icons),
   ];
   for (const file of files) assert.ok(fs.existsSync(path.join(root, file)), file);
-  for (const page of [manifest.action.default_popup, manifest.options_ui.page]) {
+  for (const page of [manifest.action.default_popup, manifest.options_ui.page, 'extension/tools.html']) {
     for (const [, ref] of read(page).matchAll(/(?:src|href)="([^"]+)"/g)) {
       if (/^(?:https?:|#)/.test(ref)) continue;
       assert.ok(fs.existsSync(path.join(root, path.dirname(page), ref)), `${page} -> ${ref}`);
@@ -177,6 +179,39 @@ function harness() {
     for (const listener of target.listeners) listener({ source: target.global, data: structuredClone(data) });
   }
 
+  const SETTING_KEYS = ['BCE_ENABLED', 'BCE_ALL_PAGES', 'BCE_AUTOSCROLL', 'BCE_OPTIONS', 'BCE_AUTO_SUBMIT'];
+  const settings = () => Object.fromEntries([...store].filter(([key]) => SETTING_KEYS.includes(key)).map(([key, value]) => [key, structuredClone(value)]));
+  // 模拟扩展 service worker 的最小契约：只返回设置，记录正文从不进入页面消息。
+  function pushSettingsChanged() {
+    for (const listener of runtimeListeners) listener({ type: 'BCE_SETTINGS_CHANGED' }, { id: 'test-extension' }, () => {});
+  }
+  const serviceWorker = {
+    async sendMessage(message) {
+      switch (message?.type) {
+        case 'BCE_GET_SETTINGS':
+          return { ok: true, payload: settings() };
+        case 'BCE_PATCH_SETTINGS': {
+          const changes = {};
+          for (const [key, value] of Object.entries(message.patch || {})) {
+            if (!SETTING_KEYS.includes(key)) return { ok: false, error: 'forbidden key' };
+            if (JSON.stringify(store.get(key)) === JSON.stringify(value)) continue;
+            changes[key] = { oldValue: store.get(key), newValue: structuredClone(value) };
+            store.set(key, structuredClone(value));
+          }
+          if (Object.keys(changes).length) {
+            for (const listener of storageListeners) await listener(changes, 'local');
+            pushSettingsChanged();
+          }
+          return { ok: true, payload: { changed: Object.keys(changes) } };
+        }
+        case 'BCE_CAPTURE_DRAFT':
+          return { ok: false, error: 'no draft' };
+        default:
+          return { ok: false, error: 'unknown request' };
+      }
+    },
+  };
+
   world('main');
   world('iso', {
     chrome: {
@@ -196,11 +231,13 @@ function harness() {
             }
             if (Object.keys(changes).length) {
               for (const listener of storageListeners) await listener(changes, 'local');
+              pushSettingsChanged();
             }
           },
           async remove(key) {
             if (store.delete(key)) {
               for (const listener of storageListeners) await listener({ [key]: { oldValue: undefined, newValue: undefined } }, 'local');
+              pushSettingsChanged();
             }
           },
         },
@@ -209,6 +246,7 @@ function harness() {
       runtime: {
         id: 'test-extension',
         onMessage: { addListener: (listener) => runtimeListeners.push(listener) },
+        sendMessage: (message) => serviceWorker.sendMessage(message),
       },
     },
     navigator: { clipboard: { writeText: async (text) => clipboard.push(text) } },
@@ -275,7 +313,8 @@ test('writes reach extension storage, echo other tabs, and never leave the BCE_ 
   await h.until(h.main.GM_setValue('BCE_ENABLED', false));
   assert.equal(h.store.get('BCE_ENABLED'), false);
   await assert.rejects(h.until(h.main.GM_setValue('SECRET', 1)), /forbidden/);
-  await assert.rejects(h.until(h.main.GM_deleteValue('SECRET')), /forbidden/);
+  assert.equal(typeof h.main.GM_deleteValue, 'undefined');
+  assert.equal(typeof h.main.GM_listValues, 'undefined');
   assert.equal(h.store.has('SECRET'), false);
   await h.until(h.main.GM_setValue('BCE_ENABLED', true));
   await h.flush();
@@ -289,19 +328,19 @@ test('writes reach extension storage, echo other tabs, and never leave the BCE_ 
   assert.equal(h.main.GM_getValue('BCE_ENABLED', true), false);
 });
 
-test('saved comment records round-trip through extension storage', async () => {
+test('the page bridge cannot read, write, list or delete saved records', async () => {
   const h = harness();
+  const key = `BCE_RECORD_${webcrypto.randomUUID()}`;
+  h.store.set(key, { schemaVersion: 1, id: key.slice('BCE_RECORD_'.length), title: 'secret', comments: [{ text: '不应进入页面' }] });
   h.load();
   await h.flush();
-  const key = `BCE_RECORD_${webcrypto.randomUUID()}`;
-  const record = { schemaVersion: 1, id: key.slice('BCE_RECORD_'.length), comments: [{ text: '你好' }] };
-  await h.until(h.main.GM_setValue(key, record));
-  assert.ok((await h.until(h.main.GM_listValues())).includes(key));
-  assert.deepEqual(await h.until(h.main.GM_getValue(key, null)), plain(record));
-  assert.equal(await h.until(h.main.GM_getValue('BCE_RECORD_missing', null)), null);
-  await h.until(h.main.GM_deleteValue(key));
-  assert.equal(h.store.has(key), false);
-  assert.equal(await h.until(h.main.GM_getValue(key, null)), null);
+  assert.equal(await h.until(h.main.BCE_storageReady), true);
+  assert.equal(h.main.GM_getValue(key, null), null, 'record bodies are not in the page snapshot');
+  await assert.rejects(h.main.GM_setValue(key, { text: 'spoof' }), /forbidden/);
+  assert.equal(typeof h.main.GM_deleteValue, 'undefined');
+  assert.equal(typeof h.main.GM_listValues, 'undefined');
+  assert.equal(typeof h.main.GM_setClipboard, 'undefined');
+  assert.equal(h.store.get(key).comments[0].text, '不应进入页面');
 });
 
 test('the popup lists and runs page menu commands through the isolated world', async () => {
@@ -321,12 +360,15 @@ test('the popup lists and runs page menu commands through the isolated world', a
   assert.throws(() => h.main.GM_registerMenuCommand('标题', null), (error) => error.name === 'TypeError');
 });
 
-test('clipboard writes are performed by the isolated world', async () => {
+test('clipboard requests are not exposed to the page world', async () => {
   const h = harness();
   h.load();
   await h.flush();
-  await h.until(h.main.GM_setClipboard('{"version":"test"}'));
-  assert.deepEqual(h.clipboard, ['{"version":"test"}']);
+  assert.equal(typeof h.main.GM_setClipboard, 'undefined');
+  const before = h.clipboard.length;
+  h.inject('iso', { channel: 'BCE_EXT_BRIDGE_V1', kind: 'req', nonce: 'attacker-nonce', id: 7, type: 'clipboard', payload: { text: 'secret' } });
+  await h.flush();
+  assert.equal(h.clipboard.length, before);
 });
 
 test('spoofed messages cannot reach keys outside the BCE_ prefix', async () => {
@@ -358,7 +400,6 @@ test('without the isolated world the script starts with auto-expansion switched 
   assert.equal(state, false);
   assert.equal(h.main.GM_getValue('BCE_ENABLED', true), false, 'fail closed');
   assert.equal(h.main.GM_getValue('BCE_ALL_PAGES', false), false);
-  const listing = h.main.GM_listValues().then(() => 'resolved', (e) => e.message);
-  await h.timers.advance(4100);
-  assert.equal(await listing, 'timeout:storage:list');
+  assert.equal(typeof h.main.GM_listValues, 'undefined');
+  assert.equal(typeof h.main.GM_setClipboard, 'undefined');
 });

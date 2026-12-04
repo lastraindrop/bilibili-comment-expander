@@ -1,4 +1,4 @@
-// 扩展设置页：读写扩展存储中的四个设置键。保存后，已打开的 B 站页面会通过存储变更即时应用。
+// 扩展设置页：按字段提交修改，避免整份草稿覆盖弹窗或其他页面刚做的选择。
 'use strict';
 
 const SCHEMA = BCE_OPTION_SCHEMA;
@@ -11,11 +11,18 @@ const SWITCHES = [
   { key: 'allPages', label: '加载楼中楼全部页', hint: '实验功能，会发出较多请求' },
   { key: 'autoScroll', label: '进入页面时唤醒评论区', hint: '只在评论区尚未加载时生效' },
 ];
+const OPTION_KEYS = ['preset', 'triggerGap', 'maxInFlight', 'viewportMargin', 'catchUp', 'maxPages', 'pageBudget'];
 
+let base = null; // 最近一次从存储确认的值
 let draft = null; // 表单当前表示的值
-let dirty = false; // 有未保存的修改时不被其他页面的变更覆盖
+let edited = new Set(); // 本次实际修改的字段；只提交这些键
+let saveVersion = 0;
 
-// 与脚本的 validateOptions 规则相同：版本不符或非法的值回落到默认
+function defaults() {
+  return { enabled: true, allPages: false, autoScroll: false, options: sanitizeOptions(null) };
+}
+
+// 与脚本的 validateOptions 规则相同：版本不符或非法的值回落到默认。
 function sanitizeOptions(value) {
   const options = { ...SCHEMA.defaults };
   const saved = value && value.version === options.version ? value : {};
@@ -33,10 +40,6 @@ function sanitizeOptions(value) {
   return Object.assign(options, SCHEMA.presets[options.preset]);
 }
 
-function defaults() {
-  return { enabled: true, allPages: false, autoScroll: false, options: sanitizeOptions(null) };
-}
-
 function presetHint(name) {
   if (name === 'custom') return '在下方「高级」里自行调整间隔和在途上限';
   const preset = SCHEMA.presets[name];
@@ -44,6 +47,7 @@ function presetHint(name) {
 }
 
 const marginLabel = (value) => (value === 0 ? '仅可见楼层' : `上下各 ${value} 倍视口高度`);
+const dirty = () => edited.size > 0;
 
 function setStatus(message, kind) {
   const status = $('status');
@@ -51,9 +55,15 @@ function setStatus(message, kind) {
   status.className = `save-status ${kind || ''}`;
 }
 
-function markDirty() {
-  dirty = true;
-  setStatus('有未保存的修改');
+function markDirty(field) {
+  if (field) edited.add(field);
+  setStatus(dirty() ? `有 ${edited.size} 项未保存的修改` : '');
+}
+
+function setSwitch(key, value) {
+  draft[key] = value;
+  markDirty(key);
+  fill();
 }
 
 function fill() {
@@ -62,11 +72,7 @@ function fill() {
   for (const item of SWITCHES) {
     switches.append(switchRow({
       label: item.label, hint: item.hint, checked: draft[item.key],
-      onToggle: () => {
-        draft[item.key] = !draft[item.key];
-        markDirty();
-        fill();
-      },
+      onToggle: () => setSwitch(item.key, !draft[item.key]),
     }));
   }
   const options = draft.options;
@@ -85,38 +91,42 @@ function fill() {
 }
 
 async function load() {
-  const data = await chrome.storage.local.get(Object.values(SCHEMA.keys));
-  const flag = (key, fallback) => (typeof data[SCHEMA.keys[key]] === 'boolean' ? data[SCHEMA.keys[key]] : fallback);
-  draft = {
-    enabled: flag('enabled', true),
-    allPages: flag('allPages', false),
-    autoScroll: flag('autoScroll', false),
-    options: sanitizeOptions(data[SCHEMA.keys.options]),
+  const response = await chrome.runtime.sendMessage({ type: 'BCE_GET_SETTINGS' });
+  if (!response?.ok) throw new Error(response?.error || '读取设置失败');
+  const data = response.payload || {};
+  base = {
+    enabled: typeof data.BCE_ENABLED === 'boolean' ? data.BCE_ENABLED : true,
+    allPages: typeof data.BCE_ALL_PAGES === 'boolean' ? data.BCE_ALL_PAGES : false,
+    autoScroll: typeof data.BCE_AUTOSCROLL === 'boolean' ? data.BCE_AUTOSCROLL : false,
+    options: sanitizeOptions(data.BCE_OPTIONS),
   };
-  dirty = false;
+  draft = { ...base, options: { ...base.options } };
+  edited = new Set();
+  fill();
+  setStatus('');
+}
+
+// 外部修改只合并未被编辑的字段；已编辑字段保留用户的草稿，交由提交时的当前值判断冲突。
+function mergeExternal(data) {
+  if (!base) return;
+  const next = {
+    enabled: typeof data.BCE_ENABLED === 'boolean' ? data.BCE_ENABLED : base.enabled,
+    allPages: typeof data.BCE_ALL_PAGES === 'boolean' ? data.BCE_ALL_PAGES : base.allPages,
+    autoScroll: typeof data.BCE_AUTOSCROLL === 'boolean' ? data.BCE_AUTOSCROLL : base.autoScroll,
+    options: sanitizeOptions(data.BCE_OPTIONS),
+  };
+  for (const key of ['enabled', 'allPages', 'autoScroll']) {
+    base[key] = next[key];
+    if (!edited.has(key)) draft[key] = next[key];
+  }
+  for (const key of OPTION_KEYS) {
+    base.options[key] = next.options[key];
+    if (!edited.has(`options.${key}`)) draft.options[key] = next.options[key];
+  }
   fill();
 }
 
-form.addEventListener('input', () => {
-  const preset = fields.preset.value;
-  if (draft.options.preset !== preset) {
-    draft.options.preset = preset;
-    fill(); // 切换预设会更新间隔、在途上限和高级区的可用状态
-  } else {
-    draft.options.viewportMargin = fields.viewportMargin.valueAsNumber;
-    $('viewportMargin-out').textContent = marginLabel(fields.viewportMargin.valueAsNumber);
-    draft.options.catchUp = fields.catchUp.checked;
-    // 重绘表单前先记下已经输入的数字，避免被旧值覆盖
-    for (const key of SCHEMA.integers) {
-      if (Number.isFinite(fields[key].valueAsNumber)) draft.options[key] = fields[key].valueAsNumber;
-    }
-  }
-  markDirty();
-});
-
-form.addEventListener('submit', async (event) => {
-  event.preventDefault();
-  if (!form.reportValidity()) return;
+function fieldRead() {
   const options = {
     ...draft.options,
     version: SCHEMA.defaults.version,
@@ -126,33 +136,110 @@ form.addEventListener('submit', async (event) => {
   };
   for (const key of SCHEMA.integers) options[key] = fields[key].valueAsNumber;
   Object.assign(options, SCHEMA.presets[options.preset]);
-  const value = {
-    [SCHEMA.keys.enabled]: draft.enabled,
-    [SCHEMA.keys.allPages]: draft.allPages,
-    [SCHEMA.keys.autoScroll]: draft.autoScroll,
-    [SCHEMA.keys.options]: options,
+  return {
+    enabled: draft.enabled,
+    allPages: draft.allPages,
+    autoScroll: draft.autoScroll,
+    options,
   };
-  try {
-    await chrome.storage.local.set(value);
-    draft.options = sanitizeOptions(options);
-    dirty = false;
+}
+
+function diffPatch(next) {
+  const patch = {};
+  for (const key of ['enabled', 'allPages', 'autoScroll']) {
+    if (edited.has(key) && next[key] !== base[key]) {
+      patch[key === 'enabled' ? 'BCE_ENABLED' : key === 'allPages' ? 'BCE_ALL_PAGES' : 'BCE_AUTOSCROLL'] = next[key];
+    }
+  }
+  const options = {};
+  let optionsChanged = false;
+  for (const key of OPTION_KEYS) {
+    if (!edited.has(`options.${key}`)) continue;
+    if (JSON.stringify(next.options[key]) === JSON.stringify(base.options[key])) continue;
+    options[key] = next.options[key];
+    optionsChanged = true;
+  }
+  if (optionsChanged) {
+    options.version = SCHEMA.defaults.version;
+    patch.BCE_OPTIONS = options;
+  }
+  return patch;
+}
+
+form.addEventListener('input', (event) => {
+  const name = event.target?.name;
+  if (!name) return;
+  if (name === 'preset') {
+    draft.options.preset = fields.preset.value;
+    // 预设的值立即反映在表单上，避免显示上一个预设的旧间隔。
+    Object.assign(draft.options, SCHEMA.presets[draft.options.preset] || {});
+    edited.add('options.preset');
     fill();
+    markDirty();
+    return;
+  }
+  if (name === 'catchUp') {
+    draft.options.catchUp = fields.catchUp.checked;
+    edited.add('options.catchUp');
+  } else if (name === 'viewportMargin') {
+    draft.options.viewportMargin = fields.viewportMargin.valueAsNumber;
+    $('viewportMargin-out').textContent = marginLabel(fields.viewportMargin.valueAsNumber);
+    edited.add('options.viewportMargin');
+  } else if (SCHEMA.integers.includes(name) && Number.isFinite(fields[name].valueAsNumber)) {
+    draft.options[name] = fields[name].valueAsNumber;
+    edited.add(`options.${name}`);
+  }
+  markDirty();
+});
+
+form.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (!form.reportValidity()) return;
+  const next = fieldRead();
+  const patch = diffPatch(next);
+  if (!Object.keys(patch).length) {
+    setStatus('没有需要保存的修改。');
+    return;
+  }
+  const version = ++saveVersion;
+  try {
+    const response = await chrome.runtime.sendMessage({ type: 'BCE_PATCH_SETTINGS', patch });
+    if (!response?.ok) throw new Error(response?.error || '保存失败');
+    if (version !== saveVersion) return;
+    await load();
     setStatus('已保存，已打开的 B 站页面会立即应用', 'ok');
   } catch (e) {
-    setStatus(`保存失败：${e.message}`, 'error');
+    if (version === saveVersion) setStatus(`保存失败：${e.message}`, 'error');
   }
 });
 
 $('reset').addEventListener('click', () => {
   draft = defaults();
-  markDirty();
+  for (const key of ['enabled', 'allPages', 'autoScroll']) edited.add(key);
+  for (const key of OPTION_KEYS) edited.add(`options.${key}`);
   fill();
   setStatus('已填入默认值，保存后生效');
 });
 
+const SETTING_KEYS = ['BCE_ENABLED', 'BCE_ALL_PAGES', 'BCE_AUTOSCROLL', 'BCE_OPTIONS'];
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== 'local' || dirty || !Object.keys(changes).some((key) => key.startsWith('BCE_'))) return;
-  void load();
+  if (area !== 'local' || !Object.keys(changes).some((key) => SETTING_KEYS.includes(key))) return;
+  if (!base) return;
+  if (!dirty()) {
+    void load().catch((e) => setStatus(`读取设置失败：${e.message}`, 'error'));
+    return;
+  }
+  // 只合并外部的新值；已编辑字段的草稿不被覆盖。
+  const data = {};
+  for (const [key, { newValue }] of Object.entries(changes)) data[key] = newValue;
+  const merged = {
+    BCE_ENABLED: changes.BCE_ENABLED ? changes.BCE_ENABLED.newValue : base.enabled,
+    BCE_ALL_PAGES: changes.BCE_ALL_PAGES ? changes.BCE_ALL_PAGES.newValue : base.allPages,
+    BCE_AUTOSCROLL: changes.BCE_AUTOSCROLL ? changes.BCE_AUTOSCROLL.newValue : base.autoScroll,
+    BCE_OPTIONS: changes.BCE_OPTIONS ? changes.BCE_OPTIONS.newValue : base.options,
+  };
+  mergeExternal(merged);
+  setStatus('有其他页面更新了设置；未编辑的字段已同步。', 'ok');
 });
 
 (function setup() {
