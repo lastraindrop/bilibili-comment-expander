@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>B站评论一键展开 · 扩展设置</title>
+  <link rel="stylesheet" href="ui.css">
+</head>
+<body class="options">
+  <header class="options-header">
+    <div class="options-header-inner">
+      <img src="icons/icon48.png" width="44" height="44" alt="">
+      <div>
+        <h1>B站评论一键展开</h1>
+        <p class="sub">扩展设置 <span class="version" id="version"></span></p>
+      </div>
+    </div>
+  </header>
+
+  <main class="options-main">
+    <form id="form" class="options-form" novalidate>
+      <section class="card">
+        <h2>开关</h2>
+        <div id="switches"></div>
+      </section>
+
+      <section class="card">
+        <h2>展开节奏</h2>
+        <div class="row">
+          <div class="row-text">
+            <label class="row-title" for="preset-balanced">速率预设</label>
+            <div class="row-hint" id="preset-hint"></div>
+          </div>
+          <div class="segmented" role="radiogroup" aria-label="速率预设">
+            <label><input type="radio" name="preset" value="balanced" id="preset-balanced"><span>平衡</span></label>
+            <label><input type="radio" name="preset" value="economy"><span>省请求</span></label>
+            <label><input type="radio" name="preset" value="custom"><span>自定义</span></label>
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-text">
+            <label class="row-title" for="viewportMargin">预展开范围</label>
+            <div class="row-hint">视口上下多少倍有效视口高度内的楼层会被展开</div>
+          </div>
+          <div class="range">
+            <input type="range" name="viewportMargin" id="viewportMargin" min="0" max="2" step="0.25">
+            <output id="viewportMargin-out" for="viewportMargin"></output>
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-text">
+            <label class="row-title" for="catchUp">空闲时补展开</label>
+            <div class="row-hint">快速滚动时被限速落下的楼层，空闲后再补上；固定最多 30 次</div>
+          </div>
+          <input type="checkbox" class="check" name="catchUp" id="catchUp">
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>高级</h2>
+        <div class="row" data-preset-locked>
+          <div class="row-text">
+            <label class="row-title" for="triggerGap">最小触发间隔</label>
+            <div class="row-hint">两次派发之间至少间隔多久；预设生效时不可改</div>
+          </div>
+          <div class="number"><input type="number" name="triggerGap" id="triggerGap" required><span>毫秒</span></div>
+        </div>
+        <div class="row" data-preset-locked>
+          <div class="row-text">
+            <label class="row-title" for="maxInFlight">在途任务上限</label>
+            <div class="row-hint">脚本同时等待中的展开或分页请求</div>
+          </div>
+          <div class="number"><input type="number" name="maxInFlight" id="maxInFlight" required><span>个</span></div>
+        </div>
+        <div class="row">
+          <div class="row-text">
+            <label class="row-title" for="maxPages">每楼分页上限</label>
+            <div class="row-hint">含首包；1 表示只加载首包，达到上限时保留原生分页</div>
+          </div>
+          <div class="number"><input type="number" name="maxPages" id="maxPages" required><span>页</span></div>
+        </div>
+        <div class="row">
+          <div class="row-text">
+            <label class="row-title" for="pageBudget">本页派发预算</label>
+            <div class="row-hint">含首包、重试、补展开和分页；用完后本页不再主动派发</div>
+          </div>
+          <div class="number"><input type="number" name="pageBudget" id="pageBudget" required><span>次</span></div>
+        </div>
+      </section>
+    </form>
+    <p class="footnote">这些设置与页面内的「展开设置」对话框共用同一份配置。请求限额只约束脚本主动派发的任务，不代表 B 站的服务器配额。</p>
+  </main>
+
+  <footer class="options-footer">
+    <div class="options-footer-inner">
+      <button type="button" class="btn" id="reset">恢复默认值</button>
+      <button type="submit" form="form" class="btn btn-primary">保存设置</button>
+      <span class="save-status" id="status" role="status" aria-live="polite"></span>
+    </div>
+  </footer>
+
+  <script src="options-schema.js"></script>
+  <script src="ui.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

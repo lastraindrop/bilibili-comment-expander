@@ -5,16 +5,17 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'bilibili-comment-expander.user.js'), 'utf8');
-const entry = "  if (document.readyState === 'loading') {";
+const entry = '  function launch() {';
 assert.ok(source.includes(entry));
 const script = new vm.Script(source.replace(entry, `
   globalThis.api = { state, scan, scheduleScan, maybeDispatchPage, buildReport, registerMenus,
     queueVisibleThread, trackManualInteraction, retryFailed, syncLocation, validateOptions,
     refreshCommentTools, commentContexts, searchTerms, findComments, parseUid, commentAuthors,
-    recordScope, makeCommentRecord, saveCommentRecord, listCommentRecords, recordExport };
+    recordScope, makeCommentRecord, saveCommentRecord, listCommentRecords, recordExport,
+    watchStoredSettings, setEnabled, setOptions, OPTION_RANGES, DEFAULT_OPTIONS, PRESETS };
 ${entry}`));
 
-function fixture(saved = {}, sharedRecords = new Map()) {
+function fixture(saved = {}, sharedRecords = new Map(), hooks = {}) {
   let time = 0;
   let nextTimer = 0;
   const timers = new Map();
@@ -24,7 +25,10 @@ function fixture(saved = {}, sharedRecords = new Map()) {
   const rows = [];
   const location = { href: 'https://www.bilibili.com/video/BVprivate?p=1&vd_source=tracking' };
   const metadata = [];
-  const document = { readyState: 'loading', hidden: false, addEventListener() {},
+  const domListeners = [];
+  const valueListeners = [];
+  const writes = [];
+  const document = { readyState: 'loading', hidden: false, addEventListener(type, handler) { domListeners.push({ type, handler }); },
     querySelectorAll: (selector) => selector === 'bili-comments' ? hosts : metadata };
   const window = { innerHeight: 900, innerWidth: 1200, getComputedStyle: (el) => el.style ?? {} };
   const host = {
@@ -41,10 +45,12 @@ function fixture(saved = {}, sharedRecords = new Map()) {
     performance: { now: () => time },
     console: { log: (...args) => messages.push(args), info: (...args) => messages.push(args) },
     GM_getValue: (key, fallback) => sharedRecords.get(key) ?? saved[key] ?? fallback,
-    GM_setValue: (key, value) => sharedRecords.set(key, structuredClone(value)),
+    GM_setValue: (key, value) => { writes.push(key); sharedRecords.set(key, structuredClone(value)); },
     GM_listValues: () => [...sharedRecords.keys()],
     GM_deleteValue: (key) => sharedRecords.delete(key),
     GM_registerMenuCommand: (title, handler) => menus.push({ title, handler }),
+    GM_addValueChangeListener: (key, listener) => valueListeners.push({ key, listener }),
+    BCE_storageReady: hooks.storageReady,
     setTimeout(callback, delay) {
       assert.ok(Number.isFinite(delay));
       timers.set(++nextTimer, { callback, due: time + delay });
@@ -107,7 +113,8 @@ function fixture(saved = {}, sharedRecords = new Map()) {
     api.state.options = { ...api.state.options, preset: 'custom', triggerGap: 300, maxInFlight: 2 };
   }
 
-  return { api, row, rows, calls, menus, messages, location, document, advance, enableTwoSlots, host, hosts, metadata };
+  return { api, row, rows, calls, menus, messages, location, document, advance, enableTwoSlots, host, hosts, metadata,
+    domListeners, valueListeners, writes, saved };
 }
 
 test('removing in-flight rows releases their slots without waiting for timeout', async () => {
@@ -559,4 +566,47 @@ test('corrupt storage entries are isolated and capacity errors preserve the orig
   assert.equal(library.records.length, 0);
   await assert.rejects(f.api.saveCommentRecord({ id: crypto.randomUUID() }), /容量/);
   assert.equal(shared.size, 200);
+});
+
+test('startup waits for an async storage hook and re-reads settings once it resolves', async () => {
+  const shared = new Map();
+  let resolveReady;
+  const f = fixture({}, shared, { storageReady: new Promise((resolve) => { resolveReady = resolve; }) });
+  assert.equal(f.api.state.enabled, true);
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  assert.equal(f.domListeners.length, 0, 'must not start before storage is ready');
+  shared.set('BCE_ENABLED', false);
+  resolveReady(true);
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  assert.equal(f.domListeners.filter(({ type }) => type === 'DOMContentLoaded').length, 1);
+  assert.equal(f.api.state.enabled, false);
+});
+
+test('a rejected storage hook still starts the script with defaults', async () => {
+  const f = fixture({}, new Map(), { storageReady: Promise.reject(new Error('storage unavailable')) });
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  assert.equal(f.domListeners.filter(({ type }) => type === 'DOMContentLoaded').length, 1);
+  assert.equal(f.api.state.enabled, true);
+});
+
+test('remote setting changes apply without writing back to storage', () => {
+  const f = fixture();
+  f.api.registerMenus();
+  f.api.watchStoredSettings();
+  assert.deepEqual(f.valueListeners.map(({ key }) => key), ['BCE_ENABLED', 'BCE_ALL_PAGES', 'BCE_AUTOSCROLL', 'BCE_OPTIONS']);
+  const listener = (key) => f.valueListeners.find((entry) => entry.key === key).listener;
+  listener('BCE_ENABLED')('BCE_ENABLED', true, false, false); // 自己写入的回声：忽略
+  assert.equal(f.api.state.enabled, true);
+  listener('BCE_ENABLED')('BCE_ENABLED', true, false, true);
+  assert.equal(f.api.state.enabled, false);
+  listener('BCE_ALL_PAGES')('BCE_ALL_PAGES', false, true, true);
+  assert.equal(f.api.state.loadAllPages, true);
+  listener('BCE_OPTIONS')('BCE_OPTIONS', null, { version: 1, preset: 'economy', catchUp: false }, true);
+  assert.equal(f.api.state.options.triggerGap, 1000);
+  assert.equal(f.api.state.options.catchUp, false);
+  listener('BCE_OPTIONS')('BCE_OPTIONS', null, { version: 1, preset: 'economy', catchUp: false }, true);
+  assert.equal(f.writes.length, 0);
+  f.menus.find(({ title }) => title.includes('自动展开')).handler();
+  assert.equal(f.api.state.enabled, true);
+  assert.deepEqual(f.writes, ['BCE_ENABLED']);
 });

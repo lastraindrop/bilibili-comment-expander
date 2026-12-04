@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         B站评论一键展开 (Bilibili Comment Expander)
 // @namespace    http://tampermonkey.net/
-// @version      2.2.0
+// @version      2.3.0
 // @description  就近展开 B 站楼中楼，搜索已读评论、查找作者并保存本地记录
 // @author       Sisyphus
 // @license      MIT
 // 注意：B 站会把页面重定向到带语言前缀的路径（如 /zh-Hans/video/...），两种形态都要匹配
+// 浏览器扩展版直接把本文件作为页面世界的内容脚本加载，改动后需同步根目录 manifest.json 的版本与匹配规则
 // @match        *://www.bilibili.com/video/*
 // @match        *://www.bilibili.com/*/video/*
 // @match        *://www.bilibili.com/bangumi/play/*
@@ -24,6 +25,7 @@
 // @grant        GM_listValues
 // @grant        GM_deleteValue
 // @grant        GM_setClipboard
+// @grant        GM_addValueChangeListener
 // @noframes
 // @run-at       document-idle
 // ==/UserScript==
@@ -32,7 +34,7 @@
   'use strict';
 
   const TAG = '[B站评论展开]';
-  const VERSION = '2.2.0';
+  const VERSION = '2.3.0';
 
   // ============================================================
   // 配置
@@ -71,11 +73,17 @@
     triggered: 0, retried: 0, expanded: 0, failed: 0, catchUp: 0,
     pagesMerged: 0, pagesFailed: 0, dispatched: 0, partial: 0,
   });
+  function readSettings() {
+    return {
+      enabled: loadBoolean('BCE_ENABLED', true),
+      loadAllPages: loadBoolean('BCE_ALL_PAGES', false),
+      autoScroll: loadBoolean('BCE_AUTOSCROLL', false),
+      options: validateOptions(load('BCE_OPTIONS', null)),
+    };
+  }
+
   const state = {
-    enabled: loadBoolean('BCE_ENABLED', true),
-    loadAllPages: loadBoolean('BCE_ALL_PAGES', false),
-    autoScroll: loadBoolean('BCE_AUTOSCROLL', false),
-    options: validateOptions(load('BCE_OPTIONS', null)),
+    ...readSettings(),
     paused: false,
     debug: false,
     startedAt: Date.now(),
@@ -90,6 +98,10 @@
   function loadBoolean(key, fallback) {
     const value = load(key, fallback);
     return typeof value === 'boolean' ? value : fallback;
+  }
+
+  function reloadSettings() {
+    Object.assign(state, readSettings());
   }
 
   function validateOptions(saved) {
@@ -118,7 +130,9 @@
   }
   function save(key, value) {
     try {
-      if (typeof GM_setValue === 'function') GM_setValue(key, value);
+      const writing = typeof GM_setValue === 'function' ? GM_setValue(key, value) : undefined;
+      // 部分宿主的写入是异步的，失败同样要记账
+      if (writing && typeof writing.then === 'function') writing.catch((e) => recordError('保存设置', e));
     } catch (e) {
       recordError('保存设置', e);
     }
@@ -826,35 +840,77 @@
   }
   const mark = (on) => (canRenew ? (on ? '✅ ' : '❌ ') : '');
 
-  function registerMenus() {
-    setMenu('enable', `${mark(state.enabled)}自动展开楼中楼`, () => {
-      state.enabled = !state.enabled;
-      activityEpoch++;
-      save('BCE_ENABLED', state.enabled);
-      console.log(TAG, state.enabled ? '已启用' : '已停用');
-      registerMenus();
-      scheduleScan(0);
-    });
-    setMenu('allPages', `${mark(state.loadAllPages)}加载楼中楼全部页（实验，请求较多）`, () => {
-      state.loadAllPages = !state.loadAllPages;
-      autoPagesEpoch++;
-      if (state.loadAllPages) resetPagePlans(['cancelled']);
-      save('BCE_ALL_PAGES', state.loadAllPages);
-      console.log(TAG, '加载全部页：', state.loadAllPages);
-      registerMenus();
-      scheduleScan(0);
-    });
-    setMenu('scroll', `${mark(state.autoScroll)}进入页面时唤醒未加载评论区`, () => {
-      state.autoScroll = !state.autoScroll;
-      save('BCE_AUTOSCROLL', state.autoScroll);
-      console.log(TAG, '自动滚动：', state.autoScroll);
-      registerMenus();
-      if (state.autoScroll) {
-        scrollTries = 0;
-        scrollDeadline = now() + CONFIG.scrollWindow;
-        maybeScrollToComments();
+  // 设置变更的统一入口：菜单、页面内设置对话框和存储变更监听都经过这里
+  function setEnabled(value, persist = true) {
+    if (state.enabled === value) return;
+    state.enabled = value;
+    activityEpoch++;
+    if (persist) save('BCE_ENABLED', value);
+    console.log(TAG, value ? '已启用' : '已停用');
+    registerMenus();
+    scheduleScan(0);
+  }
+
+  function setLoadAllPages(value, persist = true) {
+    if (state.loadAllPages === value) return;
+    state.loadAllPages = value;
+    autoPagesEpoch++;
+    if (value) resetPagePlans(['cancelled']);
+    if (persist) save('BCE_ALL_PAGES', value);
+    console.log(TAG, '加载全部页：', value);
+    registerMenus();
+    scheduleScan(0);
+  }
+
+  function setAutoScroll(value, persist = true) {
+    if (state.autoScroll === value) return;
+    state.autoScroll = value;
+    if (persist) save('BCE_AUTOSCROLL', value);
+    console.log(TAG, '自动滚动：', value);
+    registerMenus();
+    if (value) {
+      scrollTries = 0;
+      scrollDeadline = now() + CONFIG.scrollWindow;
+      maybeScrollToComments();
+    }
+  }
+
+  function setOptions(values, persist = true) {
+    const options = validateOptions(values);
+    if (JSON.stringify(options) === JSON.stringify(state.options)) return;
+    if (!options.catchUp) seen = new WeakSet();
+    state.options = options;
+    if (pagingRequest && pagingRequest.progress.total > options.maxPages) activityEpoch++;
+    if (persist) save('BCE_OPTIONS', options);
+    resetPagePlans(['partial', 'cancelled']);
+    scheduleScan(0);
+  }
+
+  // 其他标签页、脚本管理器的存储编辑器或扩展选项页改了设置：即时应用到当前页
+  function applyStoredSetting(key, value) {
+    if (key === 'BCE_ENABLED') setEnabled(typeof value === 'boolean' ? value : true, false);
+    else if (key === 'BCE_ALL_PAGES') setLoadAllPages(typeof value === 'boolean' ? value : false, false);
+    else if (key === 'BCE_AUTOSCROLL') setAutoScroll(typeof value === 'boolean' ? value : false, false);
+    else if (key === 'BCE_OPTIONS') setOptions(value, false);
+  }
+
+  function watchStoredSettings() {
+    if (typeof GM_addValueChangeListener !== 'function') return;
+    for (const key of ['BCE_ENABLED', 'BCE_ALL_PAGES', 'BCE_AUTOSCROLL', 'BCE_OPTIONS']) {
+      try {
+        GM_addValueChangeListener(key, (name, oldValue, newValue, remote) => {
+          if (remote) applyStoredSetting(name, newValue);
+        });
+      } catch (e) {
+        recordError('监听设置', e);
       }
-    });
+    }
+  }
+
+  function registerMenus() {
+    setMenu('enable', `${mark(state.enabled)}自动展开楼中楼`, () => setEnabled(!state.enabled));
+    setMenu('allPages', `${mark(state.loadAllPages)}加载楼中楼全部页（实验，请求较多）`, () => setLoadAllPages(!state.loadAllPages));
+    setMenu('scroll', `${mark(state.autoScroll)}进入页面时唤醒未加载评论区`, () => setAutoScroll(!state.autoScroll));
     setMenu('pause', canRenew && state.paused ? '继续本页自动处理' : '切换本页暂停状态', () => {
       syncLocation();
       state.paused = !state.paused;
@@ -978,12 +1034,7 @@
     form.addEventListener('submit', () => {
       const values = { version: DEFAULT_OPTIONS.version, preset: fields.preset.value, catchUp: fields.catchUp.checked };
       for (const key of Object.keys(OPTION_RANGES)) values[key] = fields[key].valueAsNumber;
-      if (!values.catchUp) seen = new WeakSet();
-      state.options = validateOptions(values);
-      if (pagingRequest && pagingRequest.progress.total > state.options.maxPages) activityEpoch++;
-      save('BCE_OPTIONS', state.options);
-      resetPagePlans(['partial', 'cancelled']);
-      scheduleScan(0);
+      setOptions(values);
     });
   }
 
@@ -2087,6 +2138,7 @@
   // 初始化
   // ============================================================
   function init() {
+    watchStoredSettings();
     console.log(`${TAG} 脚本已启动 v${VERSION}（自动展开：${state.enabled ? '开' : '关'}；全部页：${state.loadAllPages ? '开' : '关'}；自动滚动：${state.autoScroll ? '开' : '关'}）`);
     registerMenus();
     setupTriggers();
@@ -2098,9 +2150,17 @@
     maybeScrollToComments();
   }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init, { once: true });
-  } else {
-    init();
+  function launch() {
+    reloadSettings(); // 存储就绪后立刻采用其中的设置，不等 DOM
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', init, { once: true });
+    } else {
+      init();
+    }
   }
+
+  // 浏览器扩展版（见 extension/）的存储异步就绪：等它加载完再读取设置并启动。
+  // 脚本管理器里存储同步可用，不存在这个钩子，按原时序直接启动。
+  if (typeof globalThis.BCE_storageReady?.then === 'function') globalThis.BCE_storageReady.then(launch, launch);
+  else launch();
 })();

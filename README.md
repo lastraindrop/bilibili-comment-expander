@@ -1,6 +1,6 @@
 # B站评论一键展开 (Bilibili Comment Expander)
 
-一个 Tampermonkey 油猴脚本，用于展开、搜索和记录 B 站视频、番剧、动态等页面的评论。展开可以暂停；搜索、作者筛选和本地记录不依赖自动展开。
+一个 Tampermonkey 油猴脚本，也可以直接作为浏览器扩展加载，用于展开、搜索和记录 B 站视频、番剧、动态等页面的评论。展开可以暂停；搜索、作者筛选和本地记录不依赖自动展开。两种形态共用同一份脚本。
 
 > 仓库：[lastraindrop/bilibili-comment-expander](https://github.com/lastraindrop/bilibili-comment-expander) · [问题反馈](https://github.com/lastraindrop/bilibili-comment-expander/issues) · [更新日志](CHANGELOG.md) · [验证记录](docs/verification.md) · [评论工具设计](docs/comment-tools-plan.md) · [2.0.0 审查报告](docs/audit-report.md)
 
@@ -9,6 +9,7 @@
 - **评论搜索** — 匹配当前评论区已读的顶层评论和回复，支持多词、短语、作者筛选和原文定位。
 - **用户查找** — 按可确认的本页 UP 主、UID 或昵称筛选发言，可与关键词组合。
 - **本地记录** — 保存单条评论、整楼或已确认的回复链快照，可查看、改标题、删除和导出 JSON。
+- **两种形态** — 同一份脚本既可作油猴脚本安装，也可作为浏览器扩展加载；扩展版带工具栏弹窗和独立设置页。
 - **自动展开楼中楼回复** — 自动点击「共 N 条回复，点击查看」，加载回复内容
 - **就近展开和补展开** — 默认先处理可见楼层，再处理视口上下各一倍有效视口高度内的楼层。空闲时可补处理曾进入该范围的楼层；脚本不会专门去扫描跳过的楼层发请求。
 - **统一触发间隔和预算** — 首包、补展开和分页共用限额。默认「平衡」两次派发至少间隔 500ms、最多一个脚本在途任务；每页最多主动派发 120 次，其中补展开最多 30 次。
@@ -36,9 +37,36 @@
 2. 将 `bilibili-comment-expander.user.js` 的内容完全粘贴进去
 3. 按 `Ctrl+S` 保存
 
-> 升级到 2.2.0 时直接覆盖保存。已有的展开设置会保留。记录库存储新增列举和删除脚本本地数据所需的管理器授权；管理器不支持记录库时仍可搜索和直接导出预览。
+> 升级时直接覆盖保存。已有的展开设置会保留。记录库存储需要脚本管理器支持列举和删除脚本本地数据；不支持时仍可搜索和直接导出预览。
 
 > 后续也将提交到 Greasy Fork。
+
+### 作为浏览器扩展安装（Chrome / Edge 111+）
+
+仓库根目录就是一个可直接加载的 Manifest V3 扩展，无需构建：
+
+1. 下载或克隆本仓库
+2. 打开 `chrome://extensions`（Edge 为 `edge://extensions`），开启「开发者模式」
+3. 点击「加载已解压的扩展程序」，选择仓库根目录（含 `manifest.json` 的那一层）
+
+工具栏图标打开弹窗：显示当前页面的连接状态、三个持久化开关、「本页暂停」开关，以及脚本登记的全部页面操作（搜索与本地记录、展开设置、立即检查等）。右下角「扩展设置」打开独立的设置页，与页面内的「展开设置」对话框共用同一份配置，保存后已打开的 B 站页面会立即应用。
+
+<img src="docs/images/extension-popup.png" width="344" alt="工具栏弹窗：连接状态、开关、搜索入口和页面操作">
+
+<img src="docs/images/extension-options.png" width="620" alt="扩展设置页：开关、展开节奏和高级设置">
+
+两个页面都跟随系统的明暗主题，不加载任何外部资源。
+
+扩展版与油猴版的区别：
+
+- **同一份脚本，不同的运行方式**。脚本需要读取 B 站评论组件的实例属性，因此作为页面世界的内容脚本运行；扩展存储、剪贴板和弹窗通信在隔离世界，两者通过当前页面的 `window` 消息桥接。
+- **存储互相独立**。扩展版的设置和本地记录保存在扩展自己的 `chrome.storage.local` 中，与 Tampermonkey 的存储不互通。
+- **不要同时启用两者**。同一页面上同时运行会重复展开。
+- **桥接消息对页面可见**。页面脚本可以调用暴露在页面世界里的桥接接口，读取扩展存储中 `BCE_` 前缀的设置和已保存的评论记录。它不能访问其他存储键，也不要在不信任的页面上使用扩展版。
+- **权限**：`storage`、`clipboardWrite`，以及 `bilibili.com` 相应路径的访问权限（与油猴脚本的 `@match` 一致）。
+- **连接不上存储时不自动展开**。隔离世界脚本被拦截或未注入时，脚本按「自动展开已停用」启动，控制台会给出提示。
+
+Chrome 137 及以后的正式版不再接受命令行加载扩展，自动化验证请使用 Edge 或 Chrome for Testing。
 
 ## 使用
 
@@ -48,7 +76,7 @@
 2. 继续滚动，脚本按范围、间隔和本页预算处理新楼层；耗尽预算时可在设置中增加预算或使用 B 站原生控件。
 3. 站内切换视频、分 P 或排序后，脚本重新检测评论区。站点追加已知的追踪参数时会保留当前状态。
 
-点击 Tampermonkey 图标可看到脚本菜单：
+点击 Tampermonkey 图标可看到脚本菜单（扩展版中，同样的命令显示在工具栏弹窗里）：
 
 | 菜单项 | 说明 |
 |-------|------|
@@ -130,7 +158,7 @@ bili-comments [lazy-load]
 | 动态详情页 `t.bilibili.com` | 规则匹配；2.0.0 有线上展开记录 |
 | 空间页 `space.bilibili.com` | 规则匹配；依赖动态弹层，待专项验证 |
 
-> 各版本的实测范围见 [验证记录](docs/verification.md)。从未匹配的路由站内跳入时，能否自动注入取决于脚本管理器；必要时在详情页刷新一次。
+> 各版本的实测范围见 [验证记录](docs/verification.md)。从未匹配的路由站内跳入时，能否自动注入取决于脚本管理器；必要时在详情页刷新一次。扩展版在 Edge 158 上做过端到端验证；正式版 Chrome 111 及以上按同一引擎设计，但未在正式版 Chrome 上直接验证。
 
 ## 已知限制
 
@@ -142,21 +170,36 @@ bili-comments [lazy-load]
 ## 项目结构
 
 ```text
-bilibili-comment-expander.user.js   脚本本体（单文件，无构建步骤）
-tests/comment-expander.test.cjs      展开和评论工具的本地回归测试
-README.md                           使用说明
-CHANGELOG.md                        更新日志
-docs/verification.md                验证记录（方法、数据、未覆盖项）
-docs/comment-tools-plan.md          评论工具设计和分阶段验收
-docs/audit-report.md                2.0.0 审查报告
-LICENSE                             MIT
+manifest.json                     浏览器扩展清单（仓库根目录即扩展根目录）
+bilibili-comment-expander.user.js 脚本本体：油猴脚本，也是扩展的页面世界内容脚本
+extension/                        扩展专属文件
+  main-bridge.js                  页面世界：为脚本提供 GM_* 接口
+  isolated-bridge.js              隔离世界：扩展存储、剪贴板、与弹窗通信
+  popup.html / popup.js           工具栏弹窗
+  options.html / options.js       扩展设置页
+  commands.js / options-schema.js / ui.js / ui.css   弹窗与设置页共用的数据和样式
+  icons/                          扩展图标
+tests/comment-expander.test.cjs   脚本本体的本地回归测试
+tests/extension.test.cjs          扩展的本地测试：清单一致性、两个世界的桥接
+tests/helpers/build-icons.cjs     重新生成扩展图标
+tests/helpers/e2e-extension.cjs   浏览器端到端验证（需要 Edge 或 Chrome for Testing）
+README.md                         使用说明
+CHANGELOG.md                      更新日志
+docs/verification.md              验证记录（方法、数据、未覆盖项）
+docs/comment-tools-plan.md        评论工具设计和分阶段验收
+docs/audit-report.md              2.0.0 审查报告
+docs/images/                      扩展界面截图
+LICENSE                           MIT
 ```
 
 ## 开发与验证
 
 - 版本与变更：[CHANGELOG.md](CHANGELOG.md)
 - 验证方法与数据：[docs/verification.md](docs/verification.md)
-- 本地运行 `node --test`；修改脚本后在 Tampermonkey 中覆盖保存即可。诊断导出不包含原始网址、评论标识、宿主参数和原始错误消息。
+- `node --test`：脚本与扩展的本地测试，不需要浏览器。改动脚本版本号或 `@match` 后，测试会核对 `manifest.json` 是否同步。
+- `node tests/helpers/e2e-extension.cjs --live`：在真实浏览器里加载扩展做端到端验证，`--live` 追加线上 B 站页面的只读检查。
+- `node tests/helpers/build-icons.cjs`：重新生成扩展图标。
+- 修改脚本后在 Tampermonkey 中覆盖保存，或在扩展管理页点击「重新加载」。诊断导出不包含原始网址、评论标识、宿主参数和原始错误消息。
 
 ## 许可证
 

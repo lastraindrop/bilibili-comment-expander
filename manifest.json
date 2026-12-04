@@ -1,0 +1,69 @@
+{
+  "manifest_version": 3,
+  "name": "B站评论一键展开 (Bilibili Comment Expander)",
+  "version": "2.3.0",
+  "description": "就近展开 B 站楼中楼，搜索已读评论、查找作者并保存本地记录",
+  "minimum_chrome_version": "111",
+  "icons": {
+    "16": "extension/icons/icon16.png",
+    "32": "extension/icons/icon32.png",
+    "48": "extension/icons/icon48.png",
+    "128": "extension/icons/icon128.png"
+  },
+  "action": {
+    "default_title": "B站评论一键展开",
+    "default_popup": "extension/popup.html"
+  },
+  "options_ui": {
+    "page": "extension/options.html",
+    "open_in_tab": true
+  },
+  "permissions": ["storage", "clipboardWrite"],
+  "host_permissions": [
+    "*://www.bilibili.com/video/*",
+    "*://www.bilibili.com/*/video/*",
+    "*://www.bilibili.com/bangumi/play/*",
+    "*://www.bilibili.com/*/bangumi/play/*",
+    "*://www.bilibili.com/medialist/play/*",
+    "*://www.bilibili.com/*/medialist/play/*",
+    "*://www.bilibili.com/opus/*",
+    "*://www.bilibili.com/*/opus/*",
+    "*://t.bilibili.com/*",
+    "*://space.bilibili.com/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "*://www.bilibili.com/video/*",
+        "*://www.bilibili.com/*/video/*",
+        "*://www.bilibili.com/bangumi/play/*",
+        "*://www.bilibili.com/*/bangumi/play/*",
+        "*://www.bilibili.com/medialist/play/*",
+        "*://www.bilibili.com/*/medialist/play/*",
+        "*://www.bilibili.com/opus/*",
+        "*://www.bilibili.com/*/opus/*",
+        "*://t.bilibili.com/*",
+        "*://space.bilibili.com/*"
+      ],
+      "js": ["extension/isolated-bridge.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "*://www.bilibili.com/video/*",
+        "*://www.bilibili.com/*/video/*",
+        "*://www.bilibili.com/bangumi/play/*",
+        "*://www.bilibili.com/*/bangumi/play/*",
+        "*://www.bilibili.com/medialist/play/*",
+        "*://www.bilibili.com/*/medialist/play/*",
+        "*://www.bilibili.com/opus/*",
+        "*://www.bilibili.com/*/opus/*",
+        "*://t.bilibili.com/*",
+        "*://space.bilibili.com/*"
+      ],
+      "js": ["extension/main-bridge.js", "bilibili-comment-expander.user.js"],
+      "world": "MAIN",
+      "run_at": "document_idle"
+    }
+  ]
+}
