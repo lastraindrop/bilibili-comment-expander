@@ -19,6 +19,9 @@ const record = (overrides = {}) => ({
 
 test('record validation accepts the current schema and rejects malformed or mismatched entries', () => {
   assert.equal(RECORDS.validRecord(record(), id), true);
+  for (const bad of ['other', `TITLE_${id}`, `TAGS_${id}`, [id]]) {
+    assert.equal(RECORDS.validRecord(record({ id: bad }), bad), false);
+  }
   assert.equal(RECORDS.validRecord(record({ id: 'other' }), id), false);
   assert.equal(RECORDS.validRecord(record({ schemaVersion: 2 }), id), false);
   assert.equal(RECORDS.validRecord(record({ scope: 'whole' }), id), false);

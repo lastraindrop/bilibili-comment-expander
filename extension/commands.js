@@ -19,7 +19,7 @@ globalThis.BCE_COMMANDS = {
     '评论工具：搜索与本地记录': { group: 'tools', label: '搜索与本地记录', hint: '搜索已读评论、查找作者发言、保存评论快照', icon: 'search', closes: true },
     '跳到当前评论区': { label: '跳到评论区', icon: 'arrow-down', closes: true },
     '加载视口中央附近一楼的后续页': { label: '加载一楼后续页', icon: 'layers' },
-    '展开设置': { label: '展开设置', icon: 'sliders', closes: true },
+    '展开设置': { label: '展开设置', icon: 'sliders', opensOptions: true },
     '本页立即检查一次': { label: '立即检查', icon: 'refresh' },
     '重试本页失败的楼层': { label: '重试失败楼层', icon: 'retry' },
     '诊断评论区结构': { label: '诊断结构', icon: 'pulse' },

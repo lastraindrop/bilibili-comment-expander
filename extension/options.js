@@ -17,6 +17,7 @@ let base = null; // 最近一次从存储确认的值
 let draft = null; // 表单当前表示的值
 let edited = new Set(); // 本次实际修改的字段；只提交这些键
 let saveVersion = 0;
+let editVersion = 0;
 
 function defaults() {
   return { enabled: true, allPages: false, autoScroll: false, options: sanitizeOptions(null) };
@@ -56,6 +57,7 @@ function setStatus(message, kind) {
 }
 
 function markDirty(field) {
+  editVersion++;
   if (field) edited.add(field);
   setStatus(dirty() ? `有 ${edited.size} 项未保存的修改` : '');
 }
@@ -202,10 +204,15 @@ form.addEventListener('submit', async (event) => {
     return;
   }
   const version = ++saveVersion;
+  const submittedEditVersion = editVersion;
   try {
     const response = await chrome.runtime.sendMessage({ type: 'BCE_PATCH_SETTINGS', patch });
     if (!response?.ok) throw new Error(response?.error || '保存失败');
     if (version !== saveVersion) return;
+    if (editVersion !== submittedEditVersion) {
+      setStatus('已保存提交的修改；后续编辑尚未保存。', 'ok');
+      return;
+    }
     await load();
     setStatus('已保存，已打开的 B 站页面会立即应用', 'ok');
   } catch (e) {
@@ -214,6 +221,7 @@ form.addEventListener('submit', async (event) => {
 });
 
 $('reset').addEventListener('click', () => {
+  editVersion++;
   draft = defaults();
   for (const key of ['enabled', 'allPages', 'autoScroll']) edited.add(key);
   for (const key of OPTION_KEYS) edited.add(`options.${key}`);

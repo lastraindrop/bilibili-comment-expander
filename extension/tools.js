@@ -39,6 +39,16 @@ function sourceLabel(record) {
   return '来源页面';
 }
 
+function sourceUrl(record) {
+  try {
+    const url = new URL(record.source?.url);
+    if (url.protocol === 'https:' && !url.username && !url.password
+      && ['www.bilibili.com', 'space.bilibili.com', 't.bilibili.com'].includes(url.hostname)) return url.href;
+  } catch {
+    // Old or imported records may not contain a valid source.
+  }
+  return null;
+}
 function setStatus(text, kind = '') {
   $('status').textContent = text;
   $('status').className = `status ${kind}`;
@@ -74,14 +84,18 @@ async function exportRecords(records) {
   const content = markdown
     ? RECORDS.toMarkdown(records, options)
     : JSON.stringify(RECORDS.exportRecords(records, options), null, 2);
-  const type = markdown ? 'text/markdown;charset=utf-8' : 'application/json;charset=utf-8';
+  download(content, markdown ? 'md' : 'json');
+  setFooter(`已导出 ${records.length} 条（${markdown ? 'Markdown' : 'JSON'}）。`, 'ok');
+}
+
+function download(content, extension, name = 'bilibili-comment-records') {
+  const type = extension === 'md' ? 'text/markdown;charset=utf-8' : 'application/json;charset=utf-8';
   const url = URL.createObjectURL(new Blob([content], { type }));
   const anchor = el('a');
   anchor.href = url;
-  anchor.download = markdown ? 'bilibili-comment-records.md' : 'bilibili-comment-records.json';
+  anchor.download = `${name}.${extension}`;
   anchor.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-  setFooter(`已导出 ${records.length} 条（${markdown ? 'Markdown' : 'JSON'}）。`, 'ok');
 }
 
 function row(record) {
@@ -99,9 +113,10 @@ function row(record) {
   el('strong', null, record.title, text);
   el('span', 'record-meta', `${scopeLabel(record.scope)} · ${record.comments.length} 条 · ${new Date(record.savedAt).toLocaleString()}`, text);
   if (record.tags?.length) el('span', 'record-tags', `标签：${record.tags.join('、')}`, text);
-  if (record.source?.url) {
+  const url = sourceUrl(record);
+  if (url) {
     const source = el('a', 'record-source', sourceLabel(record), text);
-    source.href = record.source.url;
+    source.href = url;
     source.target = '_blank';
     source.rel = 'noopener noreferrer';
   }
@@ -124,9 +139,11 @@ function row(record) {
 
 function updateCount() {
   const list = sorted();
+  const hiddenSelected = selected.size - list.filter((record) => selected.has(record.id)).length;
+  const selection = selected.size ? ` 已选 ${selected.size} 项（${hiddenSelected} 项不在当前筛选中）。` : '';
   $('status').textContent = library.count
-    ? `共 ${library.count} 项，约 ${Math.ceil(library.bytes / 1024)} KiB；当前显示 ${list.length} 项。`
-    : '还没有保存的记录。在 B 站页面打开「记录…」预览后，点「在扩展中确认保存」。';
+    ? `共 ${library.count} 项，约 ${Math.ceil(library.bytes / 1024)} KiB；当前显示 ${list.length} 项。${selection}`
+    : '还没有保存的记录。准备好 B 站评论预览后，从扩展图标选择「保存当前预览」。';
   $('status').className = 'status';
 }
 
@@ -138,7 +155,7 @@ function render() {
   const parts = [];
   if (library.broken.length) parts.push(`${library.broken.length} 项正文损坏或版本不支持`);
   if (library.orphanTitles.length) parts.push(`${library.orphanTitles.length} 项只有孤立元数据`);
-  $('broken-text').textContent = `记录库里有 ${parts.join('、')}，未展示在列表中。清理会删除这些条目，正常记录不受影响。`;
+  $('broken-text').textContent = `记录库里有 ${parts.join('、')}，未展示在列表中。版本不支持的记录会保留。`;
   updateCount();
 }
 
@@ -163,9 +180,10 @@ async function showDetail(summary) {
       + (record.tags?.length ? ` · 标签 ${record.tags.join('、')}` : '');
     const source = $('dialog-source');
     source.replaceChildren();
-    if (record.source?.url) {
+    const url = sourceUrl(record);
+    if (url) {
       const link = el('a', null, `打开${sourceLabel(record)}`, source);
-      link.href = record.source.url;
+      link.href = url;
       link.target = '_blank';
       link.rel = 'noopener noreferrer';
     }
@@ -239,7 +257,8 @@ async function showDraft() {
     const { record } = await send('BCE_DRAFT_READ', { tabId: draftTab, id: draftId });
     pendingDraft = record;
     $('draft-panel').hidden = false;
-    $('draft-summary').textContent = `${record.title} · ${scopeLabel(record.scope)} · ${record.comments.length} 条`;
+    $('draft-summary').textContent = `${record.title} · ${scopeLabel(record.scope)} · ${record.comments.length} 条`
+      + (record.source?.url ? ` · ${sourceLabel(record)}：${record.source.url}` : '');
     const list = $('draft-comments');
     list.replaceChildren();
     for (const item of record.comments.slice(0, 10)) {
@@ -248,7 +267,19 @@ async function showDraft() {
       const body = el('p', null, item.text, li);
       body.style.whiteSpace = 'pre-wrap';
     }
-    if (record.comments.length > 10) el('li', null, `其余 ${record.comments.length - 10} 条将在保存后保留。`, list);
+    if (record.comments.length > 10) {
+      const more = el('li', null, null, list);
+      const button = el('button', 'btn', `查看其余 ${record.comments.length - 10} 条`, more);
+      button.type = 'button';
+      button.addEventListener('click', () => {
+        for (const item of record.comments.slice(10)) {
+          const li = el('li', null, null, list);
+          el('strong', null, item.author?.nickname || '未知作者', li);
+          el('p', null, item.text, li).style.whiteSpace = 'pre-wrap';
+        }
+        more.remove();
+      }, { once: true });
+    }
   } catch (e) {
     $('draft-panel').hidden = false;
     $('draft-summary').textContent = `无法读取当前预览：${e.message}`;
@@ -259,9 +290,8 @@ async function saveDraft() {
   if (!pendingDraft) return;
   $('save-draft').disabled = true;
   try {
-    await send('BCE_RECORD_SAVE', { record: pendingDraft });
+    await send('BCE_RECORD_SAVE', { tabId: draftTab, record: pendingDraft });
     pendingDraft = null;
-    await send('BCE_DRAFT_CLEAR', { tabId: draftTab }).catch(() => {});
     $('draft-panel').hidden = true;
     setFooter('已保存到本地记录。', 'ok');
     await refresh(true);
@@ -271,9 +301,8 @@ async function saveDraft() {
   }
 }
 
-async function discardDraft() {
+function discardDraft() {
   pendingDraft = null;
-  await send('BCE_DRAFT_CLEAR', { tabId: draftTab }).catch(() => {});
   $('draft-panel').hidden = true;
   setFooter('已放弃这份预览。');
 }
@@ -285,6 +314,40 @@ $('filter').addEventListener('input', () => {
 });
 $('sort').addEventListener('change', render);
 $('refresh').addEventListener('click', () => void refresh());
+$('backup').addEventListener('click', async () => {
+  try {
+    const latest = await send('BCE_RECORDS_LIST');
+    download(JSON.stringify(RECORDS.exportRecords(latest.records), null, 2), 'json');
+    setFooter(`已备份 ${latest.records.length} 条可读记录。`, 'ok');
+  } catch (e) {
+    setFooter(`备份失败：${e.message}`, 'error');
+  }
+});
+$('raw-backup').addEventListener('click', async () => {
+  try {
+    const values = await send('BCE_RECORDS_RAW_BACKUP');
+    download(JSON.stringify(values, null, 2), 'json', 'bilibili-comment-records-raw');
+    setFooter('已备份包括未知版本在内的原始记录数据。', 'ok');
+  } catch (e) {
+    setFooter(`备份失败：${e.message}`, 'error');
+  }
+});
+$('import').addEventListener('change', async (event) => {
+  const file = event.target.files[0];
+  event.target.value = '';
+  if (!file) return;
+  try {
+    if (file.size > RECORDS.RECORD_BYTES * 4) throw new Error('备份文件过大');
+    const bundle = JSON.parse(await file.text());
+    const preview = await send('BCE_RECORDS_IMPORT', { bundle, previewOnly: true });
+    if (!window.confirm(`导入 ${preview.added} 项，跳过 ${preview.skipped} 项同 ID 记录？`)) return;
+    const result = await send('BCE_RECORDS_IMPORT', { bundle });
+    await refresh(true);
+    setFooter(`已导入 ${result.added} 项，跳过 ${result.skipped} 项。`, 'ok');
+  } catch (e) {
+    setFooter(`导入失败：${e.message}`, 'error');
+  }
+});
 $('select-all').addEventListener('click', () => {
   const ids = sorted().map((record) => record.id);
   if (ids.every((id) => selected.has(id))) for (const id of ids) selected.delete(id);

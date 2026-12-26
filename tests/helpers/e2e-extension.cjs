@@ -63,7 +63,7 @@ let first=0,page2=0;
 Object.assign(reply,{user:{},currentPage:1,totalPage:2,list:[],showPagination:false,showSpinner:false});
 btn.addEventListener('click',()=>{first++;view.remove();reply.showSpinner=true;setTimeout(()=>{
   const a=add(replyShadow,'bili-comment-reply-renderer');a.data=data('2','branch','7','1','Same');
-  const b=add(replyShadow,'bili-comment-reply-renderer');b.data=data('3','画质失真 child','7','2','Same');
+  const b=add(replyShadow,'bili-comment-reply-renderer');b.data={...data('3','画质失真 child','7','2','Same'),ctime:1700000000};
   reply.list=[a.data,b.data];reply.showPagination=true;reply.showSpinner=false;},80);});
 reply.handleChangePage=({idx})=>{page2++;reply.currentPage=idx+1;reply.showSpinner=true;setTimeout(()=>{reply.list=[{rpid_str:'9'}];reply.showSpinner=false;},80);};
 window.state=()=>({first,page2});
@@ -236,8 +236,6 @@ class Browser {
     check('脚本在页面世界里自动展开了楼中楼', expanded === 1, `first=${expanded}`);
     const ready = await browser.evaluate(page, 'window.BCE_storageReady.then((value) => value)', true);
     check('页面世界读到了扩展存储', ready === true);
-    const leaked = await browser.evaluate(page, "!!document.querySelector('#unexpected') || typeof window.BCE_storageReady");
-    check('评论正文按纯文本处理', leaked === 'object');
 
     const popup = await browser.open(`chrome-extension://${info.id}/extension/popup.html`);
     await waitFor(() => browser.evaluate(popup, "typeof connect === 'function' ? true : null"), 8000, 'popup scripts');
@@ -296,13 +294,21 @@ class Browser {
       const hits = tools.querySelectorAll('article').length;
       pick(tools.querySelector('article'), '记录…').click();
       const dialog = [...document.querySelectorAll('dialog[open]')].at(-1);
-      pick(dialog, '在扩展中确认保存').click();
+      pick(dialog, '准备在扩展中保存').click();
       return { hits, marked: !!tools.querySelector('mark'), status: dialog.querySelector('[data-status]').textContent };
     })()`, true);
     check('页面预览交给扩展工作台', typeof preview === 'object' && preview.hits >= 1 && preview.marked
-      && preview.status.includes('扩展工作台'), JSON.stringify(preview));
+      && preview.status.includes('保存当前预览'), JSON.stringify(preview));
+    const literal = await browser.evaluate(page, `(() => {
+      const card = document.querySelector('dialog article');
+      return !!card && card.textContent.includes('<img id=unexpected>') && !card.querySelector('#unexpected');
+    })()`);
+    check('评论正文按纯文本处理', literal);
+    await browser.evaluate(popup, `chrome.runtime.sendMessage({ type: 'BCE_CAPTURE_ACTIVE_DRAFT', tabId: ${tab.id} })
+      .then(({ payload }) => chrome.tabs.create({ url: payload.url }))`, true);
     const toolsTab = await waitFor(() => browser.attachByUrl(`chrome-extension://${info.id}/extension/tools.html`), 6000, 'tools tab');
     await waitFor(() => browser.evaluate(toolsTab, "document.querySelector('#draft-panel')?.hidden === false"), 6000, 'draft panel');
+    const draftBeforeSave = await browser.evaluate(toolsTab, 'pendingDraft');
     const saved = await browser.evaluate(toolsTab, `(async () => {
       document.querySelector('#save-draft').click();
       await new Promise((resolve) => setTimeout(resolve, 700));
@@ -310,6 +316,27 @@ class Browser {
     })()`, true);
     const records = await browser.evaluate(popup, "chrome.storage.local.get(null).then((d) => Object.keys(d).filter((k) => /^BCE_RECORD_[0-9a-f-]{36}$/.test(k)).length)", true);
     check('扩展工作台保存了记录', records === 1 && saved.status.includes('已保存'), JSON.stringify(saved) + ` records=${records}`);
+    await browser.cdp.send('Page.bringToFront', {}, page);
+    await browser.evaluate(page, `[...document.querySelectorAll('dialog[open]')]
+      .find((dialog) => dialog.querySelector('[name=scope]')).close()`);
+    await waitFor(() => browser.evaluate(page, 'window.BCE_EXTENSION.preview === null'), 5000, 'preview closed');
+    const presentation = await browser.evaluate(page, `(() => {
+      const dialog = document.querySelector('dialog[open]');
+      const change = (field) => field.dispatchEvent(new Event('change'));
+      const group = dialog.querySelector('[name=group]');
+      const order = dialog.querySelector('[name=order]');
+      group.checked = true; change(group);
+      order.value = 'published'; change(order);
+      const cards = [...dialog.querySelectorAll('article')];
+      return { headings: dialog.querySelectorAll('[data-results] h3').length, cards: cards.length,
+        newestFirst: cards[0]?.textContent.includes('画质失真') };
+    })()`);
+    check('搜索按楼分组，发布时间已知的结果排在前面',
+      presentation.headings === 1 && presentation.cards === 2 && presentation.newestFirst, JSON.stringify(presentation));
+    const rejected = await browser.evaluate(toolsTab, `chrome.runtime.sendMessage({
+      type: 'BCE_RECORD_SAVE', tabId: draftTab, record: ${JSON.stringify(draftBeforeSave)}
+    })`, true);
+    check('来源关闭后拒绝保存原预览', rejected?.ok === false && rejected.error.includes('重新生成'));
 
     // 记录库标签与 Markdown；快捷栏由页面的已读索引驱动。
     const recordId = await browser.evaluate(toolsTab, "chrome.storage.local.get(null).then((d) => Object.keys(d).find((k) => /^BCE_RECORD_[0-9a-f-]{36}$/.test(k))?.slice(11))", true);
@@ -317,6 +344,19 @@ class Browser {
     await waitFor(() => browser.evaluate(toolsTab, "document.querySelector('.record-tags')?.textContent.includes('画质')"), 4000, 'record tags');
     const markdown = await browser.evaluate(toolsTab, 'RECORDS.toMarkdown(library.records, {})');
     check('记录工作台显示标签并可生成 Markdown', markdown.includes('画质') && markdown.includes('测试'), markdown.slice(0, 120));
+    const importResult = await browser.evaluate(toolsTab, `(async () => {
+      const bundle = RECORDS.exportRecords(library.records);
+      const copy = { ...bundle.records[0], id: crypto.randomUUID() };
+      bundle.records.push(copy);
+      const preview = await send('BCE_RECORDS_IMPORT', { bundle, previewOnly: true });
+      const before = await send('BCE_RECORD_GET', { id: copy.id });
+      const result = await send('BCE_RECORDS_IMPORT', { bundle });
+      const after = await send('BCE_RECORD_GET', { id: copy.id });
+      return { preview, before: before.record, result, tags: after.record?.tags };
+    })()`, true);
+    check('JSON 导入预览不写入、确认后跳过重复并保留标签',
+      importResult.preview.added === 1 && importResult.preview.skipped === 1 && importResult.before === null
+      && importResult.result.added === 1 && importResult.tags?.includes('画质'), JSON.stringify(importResult));
     const bar = await waitFor(() => browser.evaluate(page, `(() => {
       const bar = document.querySelector('#bce-shortcut');
       const status = bar?.shadowRoot?.querySelector('[data-status]')?.textContent;

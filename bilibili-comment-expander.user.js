@@ -95,7 +95,7 @@
     previousStats: newStats(),
     errors: [], // 最近若干条脚本内部错误（用于诊断报告）
     transition: null, // 站内切页后：旧宿主在退场前不接收新派发
-    retiredHosts: new Set(), // 新宿主已出现时，仍挂载的旧宿主不再参与派发
+    retiredHosts: new Map(), // 新宿主出现后，旧宿主保留退役时的标识
   };
 
   function loadBoolean(key, fallback) {
@@ -375,13 +375,17 @@
     const t = now();
     if (state.transition && t - state.transition.at > CONFIG.transitionTimeout) state.transition = null;
     const hosts = new Set(getHosts());
-    for (const host of state.retiredHosts) if (!host.isConnected) state.retiredHosts.delete(host);
+    for (const [host, key] of state.retiredHosts) {
+      if (!host.isConnected || host.getAttribute('data-params') !== key) state.retiredHosts.delete(host);
+    }
     if (state.transition) {
       const replaced = [...hosts].some((host) => !state.transition.oldHosts.has(host));
       if (replaced) {
         // 新宿主已经出现，仍挂载且身份未变的旧宿主直接退役，不再按超时恢复。
         for (const host of state.transition.oldHosts) {
-          if (host.getAttribute('data-params') === state.transition.oldParams.get(host)) state.retiredHosts.add(host);
+          if (host.getAttribute('data-params') === state.transition.oldParams.get(host)) {
+            state.retiredHosts.set(host, state.transition.oldParams.get(host));
+          }
         }
       }
     }
@@ -394,7 +398,12 @@
       observeHost(host);
       const contentChanged = activeHosts.has(host) && activeHosts.get(host) !== hostKey;
       activeHosts.set(host, hostKey);
+      const identity = hostContent(host);
       for (const r of replyRenderers(host)) {
+        const oid = digits(r.oid);
+        const type = digits(r.type);
+        if (identity && ((oid && oid !== '0' && oid !== identity.oid)
+          || (type && type !== '0' && type !== identity.type))) continue;
         if (observer) observeRoot(r.shadowRoot);
         if (contentChanged) {
           rstates.delete(r);
@@ -419,15 +428,17 @@
       settle(r, rstates.get(r), t);
     }
     if (inflight.size) scheduleScan(CONFIG.settleCheck);
-    const active = isActive();
+    const active = isActive() && budgetLeft() > 0 && activeCount() < state.options.maxInFlight;
     const candidates = [];
     const layout = new WeakMap();
+    let failed = 0;
     for (const r of rows) {
       const st = rstates.get(r);
       if (st && (st.status === 'idle' || st.status === 'failed') && loadedFirstPage(r, st)) {
         completeFirstPage(st);
         continue;
       }
+      if (st?.status === 'failed') failed++;
       if (!active || (st && st.status !== 'idle')) continue;
       const btn = viewMoreButton(r);
       if (!btn && !(st && st.before && typeof r.getList === 'function' && (!Number(r.currentPage) || Number(r.currentPage) === 1))) continue;
@@ -444,6 +455,7 @@
       const zoneRank = position.zone === 'visible' ? 0 : position.zone === 'near' ? 1 : 2;
       candidates.push({ r, st, btn, catchUp, zoneRank, centerDistance: position.centerDistance });
     }
+    state.stats.failed = failed;
     candidates.sort((a, b) => Number(a.catchUp) - Number(b.catchUp)
       || a.zoneRank - b.zoneRank || a.centerDistance - b.centerDistance);
     const next = candidates[0];
@@ -523,6 +535,7 @@
     return isActive() && job.activity === activityEpoch && job.content === contentEpoch
       && pageKey() === state.pageKey && r.isConnected && host.isConnected !== false && host.getAttribute('data-params') === job.hostKey
       && rowState(r) === st && st.pages === progress
+      && progress.status === 'idle'
       && (progress.manual || (state.loadAllPages && job.automatic === autoPagesEpoch));
   }
 
@@ -530,9 +543,9 @@
     const { r } = job;
     let sawSpinner = !!r.showSpinner;
     while (r.isConnected && now() - startedAt < CONFIG.settleTimeout) {
+      if (!pageJobIsCurrent(job)) return 'cancelled';
       if (r.showSpinner) sawSpinner = true;
       else {
-        if (!pageJobIsCurrent(job)) return 'cancelled';
         if (Number(r.currentPage) === target && r.list !== previous && replyList(r).length) return 'success';
         if (r.list !== previous || !r.showPagination) return 'changed';
         if ((sawSpinner || rejected()) && now() - startedAt >= CONFIG.settleDelay) return 'failed';
@@ -600,6 +613,11 @@
         if (absorbPage(progress, page, target)) {
           refreshCommentTools();
           if (target !== progress.total) return;
+          const expectedReplies = Number(r.count);
+          if (!Number.isSafeInteger(expectedReplies) || expectedReplies < 1 || progress.items.size !== expectedReplies) {
+            progress.status = 'unknown';
+            return;
+          }
           if (mergePages(r, progress)) {
             progress.status = 'done';
             state.stats.pagesMerged++;
@@ -808,6 +826,7 @@
       return;
     }
     state.pageKey = key;
+    if (window.BCE_EXTENSION) window.BCE_EXTENSION.preview = null;
     contentEpoch++;
     resetCommentReading();
     for (const key of Object.keys(state.stats)) state.previousStats[key] += state.stats[key];
@@ -1018,6 +1037,10 @@
   /** 对用户明确指定的一楼安排后续分页；与菜单入口共用限速、预算和取消规则。 */
   function queueThread(r) {
     if (!r) return;
+    if (!isActive()) {
+      notify('当前已暂停；未安排分页');
+      return;
+    }
     if (!r.showPagination || r.showSpinner) {
       notify('请先展开本楼，让原生分页停在第 1 页');
       console.info(TAG, '请先展开本楼，让原生分页停在第 1 页');
@@ -1042,19 +1065,12 @@
     scheduleScan(0);
   }
 
-  function queueThreadById(rootId) {
-    if (!rootId) {
-      notify('无法确认楼层');
-      return;
-    }
-    for (const host of getHosts()) {
-      for (const r of replyRenderers(host)) {
-        if (digits(r.root) !== rootId) continue;
-        queueThread(r);
-        return;
-      }
-    }
-    notify('当前页面没有找到该楼层；可能已翻页或收起');
+  function cancelThreadPages(row) {
+    const plan = row && rowState(row)?.pages;
+    if (plan?.status !== 'idle') return false;
+    plan.status = 'cancelled';
+    plan.manual = false;
+    return true;
   }
 
   // ============================================================
@@ -1171,6 +1187,10 @@
   }
 
   function showSettings() {
+    if (extensionMode()) {
+      notify('请从浏览器扩展图标打开「扩展设置」。');
+      return;
+    }
     const dialog = openDialog('B 站评论展开设置', `
       <form method="dialog">
         <p><label>速率预设 <select name="preset"><option value="balanced">平衡</option>
@@ -1189,6 +1209,7 @@
       </form>`);
     const form = dialog.querySelector('form');
     const fields = form.elements;
+    const initialOptions = { ...state.options };
     function showPreset() {
       const values = PRESETS[fields.preset.value];
       for (const key of ['triggerGap', 'maxInFlight']) {
@@ -1209,7 +1230,9 @@
     form.addEventListener('submit', () => {
       const values = { version: DEFAULT_OPTIONS.version, preset: fields.preset.value, catchUp: fields.catchUp.checked };
       for (const key of Object.keys(OPTION_RANGES)) values[key] = fields[key].valueAsNumber;
-      setOptions(values);
+      const changes = Object.fromEntries(Object.entries(values)
+        .filter(([key, value]) => value !== initialOptions[key]));
+      setOptions({ ...state.options, ...changes });
     });
   }
 
@@ -1359,7 +1382,7 @@
   let commentReadTimer = 0;
   let commentToolsDialog = null;
   let updateCommentTools = null;
-  let commentToolsApi = null; // 当前打开的面板：供扩展弹窗的搜索入口调用
+  let commentToolsApi = null; // 当前打开的面板，供楼层工具调用
   const byteSize = (value) => encoder.encode(JSON.stringify(value)).length;
   const plainText = (value) => typeof value === 'string' ? value : '';
   const normalizeSearch = (value) => value.normalize('NFKC').toLowerCase();
@@ -1528,14 +1551,15 @@
       }
       return;
     }
-    if (old) context.skippedKeys.delete(item.key);
+    let relationConflict = false;
     if (old) {
       const original = old.comment;
       if (original.level !== item.level || original.rootId !== item.rootId) return;
       // 预览不是新版本的证据：它只能补缺，不能覆盖已确认的当前页正文。
       const keepOriginal = (original.sourceRank || 0) > (item.sourceRank || 0);
-      const relationConflict = old.relationConflict
-        || (!keepOriginal && !!(original.parentId && item.parentId && original.parentId !== item.parentId));
+      relationConflict = original.sourceRank === item.sourceRank
+        && (old.relationConflict || !!(original.parentId && item.parentId && original.parentId !== item.parentId));
+      if (keepOriginal) relationConflict = old.relationConflict;
       item.parentId = relationConflict ? null : keepOriginal ? original.parentId : item.parentId || original.parentId;
       if (keepOriginal) {
         item.text = original.text;
@@ -1551,14 +1575,23 @@
       item.sourceRank = Math.max(original.sourceRank || 0, item.sourceRank || 0);
       item.observedAt = original.observedAt;
       if (JSON.stringify(item) === JSON.stringify(original) && relationConflict === old.relationConflict) return;
-      context.bytes -= old.bytes;
-      old.relationConflict = relationConflict;
     }
     item.observedAt = new Date().toISOString();
-    const bytes = byteSize(item);
-    context.items.set(item.key, { comment: item, normalized: normalizeSearch(item.text), bytes: bytes + item.text.length * 2,
-      relationConflict: old?.relationConflict ?? false });
-    context.bytes += context.items.get(item.key).bytes;
+    const bytes = byteSize(item) + item.text.length * 2;
+    const nextBytes = context.bytes - (old?.bytes ?? 0) + bytes;
+    if (nextBytes > COMMENT_BYTES) {
+      if (old) {
+        context.items.delete(item.key);
+        context.bytes -= old.bytes;
+        context.evicted = true;
+      }
+      if (old || !context.skippedKeys.has(item.key)) context.version++;
+      context.skippedKeys.add(item.key);
+      return;
+    }
+    context.items.set(item.key, { comment: item, normalized: normalizeSearch(item.text), bytes, relationConflict });
+    context.skippedKeys.delete(item.key);
+    context.bytes = nextBytes;
     context.version++;
   }
 
@@ -1571,7 +1604,11 @@
     const threads = shadow.querySelectorAll('bili-comment-thread-renderer');
     context.thread = threads[0] ?? null;
     const live = new Set();
-    const observations = [];
+    const observations = new Map();
+    function observe(item) {
+      const previous = observations.get(item.key);
+      if (!previous || item.sourceRank >= previous.sourceRank) observations.set(item.key, item);
+    }
     const caps = context.caps;
     for (const thread of threads) {
       const root = thread.shadowRoot;
@@ -1592,7 +1629,7 @@
       const top = projectComment(data, renderer, true, stableRoot);
       if (top) {
         live.add(top.key);
-        observations.push(top);
+        observe(top);
       }
       const floor = top?.rootId || stableRoot;
       if (!floor) continue;
@@ -1610,7 +1647,7 @@
         const item = projectComment(payload, element, false, floor, 2);
         if (item) {
           live.add(item.key);
-          observations.push(item);
+          observe(item);
         }
       }
       // 同一轮里，当前页/渲染条目优先于楼层预览；预览只用于补缺。
@@ -1626,12 +1663,18 @@
         const item = projectComment(itemData, null, false, floor, rank);
         if (item) {
           live.add(item.key);
-          observations.push(item);
+          observe(item);
         }
       }
     }
     // 先为这一轮的新条目腾出空间，避免每轮插入后又淘汰。
-    const incoming = new Set(observations.filter((item) => !context.items.has(item.key)).map((item) => item.key)).size;
+    for (const key of context.skippedKeys) {
+      if (!live.has(key)) {
+        context.skippedKeys.delete(key);
+        context.version++;
+      }
+    }
+    const incoming = [...observations.keys()].filter((key) => !context.items.has(key)).length;
     if (context.items.size + incoming > COMMENT_LIMIT || context.bytes > COMMENT_BYTES * 0.9) {
       for (const key of [...context.items.keys()]) {
         if (live.has(key)) continue;
@@ -1644,7 +1687,7 @@
         if (context.items.size + incoming <= COMMENT_LIMIT && context.bytes <= COMMENT_BYTES * 0.9) break;
       }
     }
-    for (const item of observations) putComment(context, item);
+    for (const item of observations.values()) putComment(context, item);
     // 当前仍挂载的条目超过上限时保留，只淘汰已卸载的旧内容。
     if (context.items.size > COMMENT_LIMIT || context.bytes > COMMENT_BYTES) {
       for (const key of [...context.items.keys()]) {
@@ -1657,10 +1700,6 @@
         context.version++;
         if (context.items.size <= COMMENT_LIMIT && context.bytes <= COMMENT_BYTES) break;
       }
-    }
-    // 当前内容本身没有超过上限时，下一次读取可以重新尝试此前跳过的条目。
-    if (live.size < COMMENT_LIMIT && context.items.size < COMMENT_LIMIT && context.bytes < COMMENT_BYTES) {
-      context.skippedKeys.clear();
     }
     if (caps.size > COMMENT_LIMIT) {
       for (const key of caps.keys()) {
@@ -1918,7 +1957,7 @@
       const id = key.slice(RECORD_PREFIX.length);
       let value;
       try { value = await GM_getValue(key, null); } catch { continue; }
-      if (validRecord(value, id)) continue;
+      if (validRecord(value, id) || (Number.isInteger(value?.schemaVersion) && value.schemaVersion !== 1)) continue;
       try {
         await GM_deleteValue(key);
         await GM_deleteValue(RECORD_META_PREFIX + id);
@@ -2083,17 +2122,22 @@
     }
     scope.addEventListener('change', () => { truncated = true; render(); });
     descendants.addEventListener('change', render);
-    const saveButton = toolButton(actions, extensionMode() ? '在扩展中确认保存' : '保存到本地记录', async () => {
+    for (const field of [title, scope, descendants]) {
+      field.addEventListener('input', () => {
+        if (!window.BCE_EXTENSION?.preview) return;
+        window.BCE_EXTENSION.preview = null;
+        saveButton.disabled = false;
+        status.textContent = '预览已更改，请重新交给扩展工作台确认。';
+      });
+    }
+    const saveButton = toolButton(actions, extensionMode() ? '准备在扩展中保存' : '保存到本地记录', async () => {
       saveButton.disabled = true;
       try {
         if (extensionMode()) {
           // 页面只把当前预览交给扩展；真正的持久化在扩展工作台里由用户确认。
           const snapshot = titledSnapshot();
           window.BCE_EXTENSION.preview = snapshot;
-          if (typeof window.BCE_EXTENSION.openSave !== 'function') throw new Error('扩展工作台未就绪');
-          status.textContent = '正在打开扩展工作台…';
-          await window.BCE_EXTENSION.openSave();
-          status.textContent = '已打开扩展工作台，请在那里检查并确认保存。';
+          status.textContent = '请保持此预览打开，从浏览器扩展图标选择「保存当前预览」。';
           return;
         }
         await saveCommentRecord(titledSnapshot());
@@ -2163,11 +2207,7 @@
     if (extensionMode()) {
       // 扩展版把记录保存在扩展自己的界面里；页面只提供「记录…」预览。
       panel.innerHTML = `<h3>本地记录</h3>
-        <p>扩展版把记录保存在扩展自己的存储中。搜索、预览和「记录…」仍可在页面里使用；查看、改名、删除和导出请在扩展工作台完成。</p>
-        <div data-library-actions></div>`;
-      toolButton(panel.querySelector('[data-library-actions]'), '打开扩展记录工作台', () => {
-        if (typeof window.BCE_EXTENSION?.openTools === 'function') window.BCE_EXTENSION.openTools();
-      });
+        <p>从浏览器扩展图标选择「本地记录」，即可查看、改名、删除或导出。也可以从搜索结果的「记录…」交接当前预览。</p>`;
       return () => {};
     }
     panel.innerHTML = `<h3>本地记录</h3><p data-library-status role="status"></p>
@@ -2257,6 +2297,8 @@
         <p data-coverage role="status"></p>
         <p><label>关键词 <input type="search" name="query" maxlength="300" placeholder='例如：画质 "很清楚"'></label></p>
         <p><label>范围 <select name="level"><option value="all">全部</option><option value="root">顶层</option><option value="reply">回复</option></select></label>
+          <label>排序 <select name="order"><option value="read">读取顺序</option><option value="published">发布时间（最新优先）</option></select></label>
+          <label><input type="checkbox" name="group"> 按楼分组</label>
           <label>作者 <select name="author"><option value="any">所有作者</option><option value="up">本页 UP 主</option>
           <option value="uid">指定 UID</option><option value="nickname">按昵称选择</option></select></label></p>
         <p data-uid hidden><label>UID 或个人空间链接 <input name="uid" maxlength="200"></label></p>
@@ -2271,6 +2313,8 @@
     const hostSelect = search.querySelector('[name="host"]');
     const query = search.querySelector('[name="query"]');
     const level = search.querySelector('[name="level"]');
+    const order = search.querySelector('[name="order"]');
+    const group = search.querySelector('[name="group"]');
     const author = search.querySelector('[name="author"]');
     const uid = search.querySelector('[name="uid"]');
     const nickname = search.querySelector('[name="nickname"]');
@@ -2286,6 +2330,10 @@
     let browse = false;
     let debounce = 0;
     let refreshLibrary;
+    const progressUpdates = [];
+    const progressTimer = setInterval(() => {
+      if (!search.hidden && !document.hidden) progressUpdates.forEach((update) => update());
+    }, 500);
     const pageSize = 20;
 
     function changeTab(isLibrary) {
@@ -2327,6 +2375,7 @@
       if (!force && lastVersion === (selected?.version ?? -1)) return;
       lastVersion = selected?.version ?? -1;
       resultList.replaceChildren();
+      progressUpdates.length = 0;
       pages.replaceChildren();
       coverage.textContent = selected ? coverageText(scopeCoverage(selected))
         : '暂未找到已确认的评论区。可滚到评论区或打开动态弹层。';
@@ -2383,11 +2432,25 @@
         });
         return;
       }
-      renderResults(findComments(selected, terms, level.value, filter), terms, filter);
+      let results = findComments(selected, terms, level.value, filter);
+      if (order.value === 'published') {
+        results.sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || ''));
+      }
+      if (group.checked) {
+        const floors = new Map();
+        for (const item of results) {
+          const key = item.rootId || item.key;
+          if (!floors.has(key)) floors.set(key, []);
+          floors.get(key).push(item);
+        }
+        results = [...floors.values()].flat();
+      }
+      renderResults(results, terms, filter);
     }
 
     function renderResults(results, terms, filter) {
       resultList.replaceChildren();
+      progressUpdates.length = 0;
       pages.replaceChildren();
       const endpoint = Math.max(0, Math.ceil(results.length / pageSize) - 1);
       page = Math.min(page, endpoint);
@@ -2396,7 +2459,14 @@
       status.textContent = (results.length ? `已读范围内 ${results.length} 条，显示 ${start + 1}–${Math.min(start + pageSize, results.length)}。`
         : '已读取范围内无结果。') + (unknown ? ` ${unknown} 条评论的作者 UID 不可用。` : '');
       const ctx = selected;
+      let previousFloor = null;
       for (const item of results.slice(start, start + pageSize)) {
+        const floorId = item.rootId || item.key;
+        if (group.checked && floorId !== previousFloor) {
+          const root = ctx.items.get(floorId)?.comment;
+          node('h3', root ? `楼层：${root.text.slice(0, 60)}` : '楼层（顶层未读取）', resultList);
+          previousFloor = floorId;
+        }
         const card = node('article', null, resultList);
         card.style.cssText = 'border-top:1px solid #ddd;padding:.75em 0;overflow-wrap:anywhere';
         node('strong', commentCaption(item), card);
@@ -2413,7 +2483,7 @@
         source.style.cssText = 'display:inline-block;margin-top:4px;font-size:12px;color:#00aeec';
         const details = node('details', null, card);
         node('summary', '查看全文与上下文', details);
-        node('p', item.text, details).style.whiteSpace = 'pre-wrap';
+          node('p', item.text, details).style.whiteSpace = 'pre-wrap';
         if (item.level === 'reply') details.addEventListener('toggle', () => {
           if (!details.open || details.dataset.contextRead) return;
           details.dataset.contextRead = 'yes';
@@ -2430,9 +2500,49 @@
           if (!locateComment(ctx, item)) status.textContent = '当前无可定位元素，可能已翻页或移出页面。';
         });
         if (item.rootId) {
+          const findRow = () => {
+            const host = [...commentContexts].find(([, context]) => context === ctx)?.[0];
+            return host && [...replyRenderers(host)].find((r) => digits(r.root) === item.rootId);
+          };
+          const paging = node('p', null, card);
+          paging.setAttribute('role', 'status');
+          function showProgress() {
+            const row = findRow();
+            const plan = row && rowState(row)?.pages;
+            const labels = { idle: '等待派发', done: '已完成', unknown: '无法确认，保留原生分页',
+              cancelled: '已取消', failed: '加载失败', partial: '超出预算或页数限制',
+              changed: '原生分页已变化', unsupported: '无法确认分页结构' };
+            const text = plan
+              ? `后续页：已确认 ${plan.lastPage}/${plan.total} 页 · ${pagingRequest?.r === row && plan.status === 'idle' ? '加载中' : labels[plan.status] || ''}`
+              : `剩余派发预算：${Math.max(0, budgetLeft())}`;
+            if (paging.textContent !== text) paging.textContent = text;
+          }
+          progressUpdates.push(showProgress);
+          showProgress();
+          toolButton(card, '看本楼已读', () => {
+            const floor = toolDialog('本楼已读评论', '<p data-coverage></p><ol></ol>');
+            floor.querySelector('[data-coverage]').textContent = coverageText(scopeCoverage(ctx, item.rootId), true);
+            const list = floor.querySelector('ol');
+            for (const comment of floorItems(ctx, item.rootId)) {
+              const row = node('li', null, list);
+              node('strong', commentCaption(comment), row);
+              node('p', comment.text, row).style.whiteSpace = 'pre-wrap';
+            }
+          });
           toolButton(card, '加载本楼后续页', () => {
             refreshCommentTools();
-            queueThreadById(item.rootId);
+            const row = findRow();
+            if (row) queueThread(row);
+            else status.textContent = '此楼已不在当前评论区。';
+            showProgress();
+          });
+          toolButton(card, '取消本楼后续页', () => {
+            if (!cancelThreadPages(findRow())) {
+              status.textContent = '本楼没有可取消的分页任务。';
+              return;
+            }
+            status.textContent = '本楼分页已取消；已发出的站点请求可能继续完成。';
+            showProgress();
           });
         }
         toolButton(card, '复制正文', async () => {
@@ -2461,13 +2571,14 @@
       clearTimeout(debounce);
       debounce = setTimeout(() => render(true), 120);
     });
-    for (const select of [level, author, candidate]) select.addEventListener('change', () => { page = 0; render(true); });
+    for (const select of [level, order, group, author, candidate]) select.addEventListener('change', () => { page = 0; render(true); });
     dialog.querySelector('[data-search-tab]').addEventListener('click', () => changeTab(false));
     dialog.querySelector('[data-library-tab]').addEventListener('click', () => changeTab(true));
     const onFocus = () => { if (!libraryPanel.hidden) refreshLibrary?.(); };
     window.addEventListener('focus', onFocus);
     dialog.addEventListener('close', () => {
       clearTimeout(debounce);
+      clearInterval(progressTimer);
       commentToolsDialog = null;
       commentToolsApi = null;
       updateCommentTools = null;
@@ -2482,9 +2593,6 @@
         browse = false;
         render(true);
       },
-      library() {
-        changeTab(true);
-      },
       up() {
         changeTab(false);
         author.value = 'up';
@@ -2494,26 +2602,9 @@
     changeTab(false);
   }
 
-  // 扩展弹窗的页面入口：打开同一个面板，但由弹窗带入关键词或记录标签。
   function openCommentSearch(text) {
     showCommentTools();
     commentToolsApi?.search(text);
-  }
-  function openCommentTools() {
-    showCommentTools();
-    commentToolsApi?.library();
-  }
-
-  // 扩展模式：让页面世界桥接可以打开同一个搜索／记录面板。
-  // 油猴模式没有 window.BCE_EXTENSION，保持菜单入口不变。
-  if (window.BCE_EXTENSION) {
-    window.BCE_EXTENSION.openSearch = openCommentSearch;
-    window.BCE_EXTENSION.openTools = openCommentTools;
-    // 只读诊断入口；不暴露可修改的实时状态对象。
-    window.BCE_EXTENSION.diagnostics = () => ({
-      enabled: state.enabled, paused: state.paused, stats: { ...state.stats },
-      pageKey: state.pageKey, errors: state.errors.length,
-    });
   }
 
   // ============================================================

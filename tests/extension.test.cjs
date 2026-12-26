@@ -179,7 +179,7 @@ function harness() {
     for (const listener of target.listeners) listener({ source: target.global, data: structuredClone(data) });
   }
 
-  const SETTING_KEYS = ['BCE_ENABLED', 'BCE_ALL_PAGES', 'BCE_AUTOSCROLL', 'BCE_OPTIONS', 'BCE_AUTO_SUBMIT'];
+  const SETTING_KEYS = ['BCE_ENABLED', 'BCE_ALL_PAGES', 'BCE_AUTOSCROLL', 'BCE_OPTIONS'];
   const settings = () => Object.fromEntries([...store].filter(([key]) => SETTING_KEYS.includes(key)).map(([key, value]) => [key, structuredClone(value)]));
   // 模拟扩展 service worker 的最小契约：只返回设置，记录正文从不进入页面消息。
   function pushSettingsChanged() {
@@ -190,20 +190,8 @@ function harness() {
       switch (message?.type) {
         case 'BCE_GET_SETTINGS':
           return { ok: true, payload: settings() };
-        case 'BCE_PATCH_SETTINGS': {
-          const changes = {};
-          for (const [key, value] of Object.entries(message.patch || {})) {
-            if (!SETTING_KEYS.includes(key)) return { ok: false, error: 'forbidden key' };
-            if (JSON.stringify(store.get(key)) === JSON.stringify(value)) continue;
-            changes[key] = { oldValue: store.get(key), newValue: structuredClone(value) };
-            store.set(key, structuredClone(value));
-          }
-          if (Object.keys(changes).length) {
-            for (const listener of storageListeners) await listener(changes, 'local');
-            pushSettingsChanged();
-          }
-          return { ok: true, payload: { changed: Object.keys(changes) } };
-        }
+        case 'BCE_PATCH_SETTINGS':
+          return { ok: false, error: 'forbidden' };
         case 'BCE_CAPTURE_DRAFT':
           return { ok: false, error: 'no draft' };
         default:
@@ -304,22 +292,18 @@ test('the stored settings are available before the script starts, in either load
   }
 });
 
-test('writes reach extension storage, echo other tabs, and never leave the BCE_ prefix', async () => {
+test('page settings are read-only and reflect options page changes', async () => {
   const h = harness();
+  h.store.set('BCE_ENABLED', true);
   h.load();
   await h.flush();
   const seen = [];
   h.main.GM_addValueChangeListener('BCE_ENABLED', (key, previous, value, remote) => seen.push([key, value, remote]));
-  await h.until(h.main.GM_setValue('BCE_ENABLED', false));
-  assert.equal(h.store.get('BCE_ENABLED'), false);
-  await assert.rejects(h.until(h.main.GM_setValue('SECRET', 1)), /forbidden/);
+  assert.equal(typeof h.main.GM_setValue, 'undefined');
   assert.equal(typeof h.main.GM_deleteValue, 'undefined');
   assert.equal(typeof h.main.GM_listValues, 'undefined');
   assert.equal(h.store.has('SECRET'), false);
-  await h.until(h.main.GM_setValue('BCE_ENABLED', true));
-  await h.flush();
-  // 自己写入：一次本地回声；随后存储未变，不再重复通知
-  assert.deepEqual(seen.filter(([, , remote]) => !remote).length, 2);
+  assert.equal(h.main.GM_getValue('BCE_ENABLED', false), true);
   // 选项页在别处改了设置：页面世界收到 remote 通知并更新快照
   const options = { enabled: false };
   await h.worlds.iso.context.chrome.storage.local.set({ BCE_ENABLED: options.enabled });
@@ -336,7 +320,7 @@ test('the page bridge cannot read, write, list or delete saved records', async (
   await h.flush();
   assert.equal(await h.until(h.main.BCE_storageReady), true);
   assert.equal(h.main.GM_getValue(key, null), null, 'record bodies are not in the page snapshot');
-  await assert.rejects(h.main.GM_setValue(key, { text: 'spoof' }), /forbidden/);
+  assert.equal(typeof h.main.GM_setValue, 'undefined');
   assert.equal(typeof h.main.GM_deleteValue, 'undefined');
   assert.equal(typeof h.main.GM_listValues, 'undefined');
   assert.equal(typeof h.main.GM_setClipboard, 'undefined');
@@ -349,6 +333,8 @@ test('the popup lists and runs page menu commands through the isolated world', a
   await h.flush();
   let runs = 0;
   const menuId = h.main.GM_registerMenuCommand('✅ 自动展开楼中楼', () => { runs++; });
+  h.inject('iso', { channel: 'BCE_EXT_BRIDGE_V1', kind: 'req', nonce: 'replacement', id: 7, type: 'hello' });
+  await h.flush();
   const listed = await h.popupMessage({ type: 'BCE_MENUS' });
   assert.equal(listed.ok, true);
   assert.deepEqual(listed.payload.menus, [{ menuId, title: '✅ 自动展开楼中楼' }]);

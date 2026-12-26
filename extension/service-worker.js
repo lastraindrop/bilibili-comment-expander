@@ -5,9 +5,7 @@
 importScripts('records.js');
 
 const RECORDS = globalThis.BCE_RECORDS;
-const SETTING_KEYS = ['BCE_ENABLED', 'BCE_ALL_PAGES', 'BCE_AUTOSCROLL', 'BCE_OPTIONS', 'BCE_AUTO_SUBMIT'];
-const PENDING_TTL = 10 * 60 * 1000; // 预览草稿只在内存里保留 10 分钟
-const draft = new Map(); // 当前标签页的待确认预览
+const SETTING_KEYS = ['BCE_ENABLED', 'BCE_ALL_PAGES', 'BCE_AUTOSCROLL', 'BCE_OPTIONS'];
 
 // 记录和设置不再对内容脚本开放。低版本 Chromium 没有这个能力时保持默认，桥接仍只提供设置读取。
 if (chrome.storage.local.setAccessLevel) {
@@ -34,7 +32,7 @@ async function readAll() {
 }
 
 async function readSettings() {
-  const all = await readAll();
+  const all = await chrome.storage.local.get(SETTING_KEYS);
   const data = {};
   for (const key of SETTING_KEYS) if (Object.hasOwn(all, key)) data[key] = all[key];
   return data;
@@ -64,7 +62,7 @@ async function readRecord(id) {
   const all = await readAll();
   const value = all[RECORDS.recordKey(id)];
   return value && RECORDS.validRecord(value, id)
-    ? { ...value, title: all[RECORDS.titleKey(id)] ?? value.title, tags: RECORDS.normalizeTags(all[RECORDS.tagsKey(id)]) }
+    ? RECORDS.recordFrom(value, all[RECORDS.titleKey(id)], all[RECORDS.tagsKey(id)])
     : null;
 }
 
@@ -123,12 +121,51 @@ async function deleteBrokenRecords() {
   return serial(async () => {
     const all = await readAll();
     const { broken, orphanTitles } = RECORDS.inspectLibrary(all);
+    const removable = broken.filter(({ id }) => {
+      const version = all[RECORDS.recordKey(id)]?.schemaVersion;
+      return !Number.isInteger(version) || version === 1;
+    });
     const keys = [
-      ...broken.flatMap(({ id }) => [RECORDS.recordKey(id), RECORDS.titleKey(id), RECORDS.tagsKey(id)]),
+      ...removable.flatMap(({ id }) => [RECORDS.recordKey(id), RECORDS.titleKey(id), RECORDS.tagsKey(id)]),
       ...orphanTitles.flatMap(({ id }) => [RECORDS.titleKey(id), RECORDS.tagsKey(id)]),
     ];
     if (keys.length) await chrome.storage.local.remove(keys);
-    return { removed: keys.length };
+    return { removed: removable.length + orphanTitles.length };
+  });
+}
+
+async function importRecords(bundle, previewOnly) {
+  if (bundle?.schemaVersion !== 1 || !Array.isArray(bundle.records) || bundle.records.length > RECORDS.RECORD_LIMIT) {
+    throw new Error('不支持的备份格式或记录数量超限');
+  }
+  return serial(async () => {
+    const all = await readAll();
+    const library = RECORDS.inspectLibrary(all);
+    const entries = {};
+    let added = 0;
+    let skipped = 0;
+    let bytes = library.bytes;
+    for (const record of bundle.records) {
+      if (!RECORDS.ID_PATTERN.test(record?.id || '') || !RECORDS.validRecord(record, record.id)) {
+        throw new Error('备份含有无效记录；未写入任何记录');
+      }
+      const key = RECORDS.recordKey(record.id);
+      if (Object.hasOwn(all, key) || Object.hasOwn(entries, key)) {
+        skipped++;
+        continue;
+      }
+      const { tags, ...body } = record;
+      const normalizedTags = RECORDS.normalizeTags(tags);
+      entries[key] = body;
+      if (normalizedTags.length) entries[RECORDS.tagsKey(record.id)] = normalizedTags;
+      bytes += RECORDS.byteSize(body) + RECORDS.byteSize(normalizedTags.length ? normalizedTags : null) + 4;
+      added++;
+    }
+    if (library.count + added > RECORDS.RECORD_LIMIT || bytes > RECORDS.RECORD_BYTES) {
+      throw new Error('导入会超过记录库容量；未写入任何记录');
+    }
+    if (!previewOnly && added) await chrome.storage.local.set(entries);
+    return { added, skipped };
   });
 }
 
@@ -141,15 +178,13 @@ async function patchSettings(patch) {
     if (Object.hasOwn(patch, 'BCE_ENABLED') && typeof patch.BCE_ENABLED === 'boolean') next.BCE_ENABLED = patch.BCE_ENABLED;
     if (Object.hasOwn(patch, 'BCE_ALL_PAGES') && typeof patch.BCE_ALL_PAGES === 'boolean') next.BCE_ALL_PAGES = patch.BCE_ALL_PAGES;
     if (Object.hasOwn(patch, 'BCE_AUTOSCROLL') && typeof patch.BCE_AUTOSCROLL === 'boolean') next.BCE_AUTOSCROLL = patch.BCE_AUTOSCROLL;
-    if (Object.hasOwn(patch, 'BCE_AUTO_SUBMIT') && typeof patch.BCE_AUTO_SUBMIT === 'boolean') next.BCE_AUTO_SUBMIT = patch.BCE_AUTO_SUBMIT;
     if (Object.hasOwn(patch, 'BCE_OPTIONS') && patch.BCE_OPTIONS && typeof patch.BCE_OPTIONS === 'object') {
       next.BCE_OPTIONS = mergeOptions(current.BCE_OPTIONS, patch.BCE_OPTIONS);
     }
     if (!Object.keys(next).length) return { changed: [] };
     await chrome.storage.local.set(next);
     // 不等待所有标签页应答：弹窗正在等待本次写入结果，后台标签页可能在忙。
-    // 广播只携带本次变更的设置键和值，避免页面再回查时受消息时序影响。
-    void broadcastSettings(next);
+    // 由存储变更监听通知页面重新读取。
     return { changed: Object.keys(next), values: next };
   });
 }
@@ -194,18 +229,8 @@ function mergeOptions(current, patch) {
   return base;
 }
 
-function draftFor(tabId) {
-  const entry = draft.get(tabId);
-  if (!entry) return null;
-  if (Date.now() - entry.at > PENDING_TTL) {
-    draft.delete(tabId);
-    return null;
-  }
-  return entry.record;
-}
-
 // 弹窗或工作台向当前页面读取「记录…」打开的那份预览；页面只返回当前可见的草稿。
-async function captureActiveDraft(tabId) {
+async function captureActiveDraft(tabId, summaryOnly) {
   let id = Number.isInteger(tabId) ? tabId : null;
   if (id == null) {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -220,28 +245,9 @@ async function captureActiveDraft(tabId) {
   }
   const record = response?.ok ? response.payload?.record : null;
   if (!record || !RECORDS.validRecord(record, record.id)) throw new Error('当前页面没有可直接保存的评论预览');
-  draft.set(id, { record, at: Date.now() });
+  if (summaryOnly) return { summary: { title: record.title, count: record.comments.length } };
   const url = chrome.runtime.getURL(`extension/tools.html?tab=${id}&draft=${encodeURIComponent(record.id)}`);
-  return { url, record };
-}
-
-async function clearDraft(tabId) {
-  for (const [id, entry] of draft) {
-    if (tabId != null && id !== tabId) continue;
-    if (Date.now() - entry.at > PENDING_TTL) draft.delete(id);
-  }
-}
-
-// 弹窗只拿当前标签页的草稿摘要；正文仍留在 service worker，确认后才可写入。
-function draftSummary(tabId) {
-  const record = draftFor(tabId);
-  if (!record) return null;
-  return {
-    id: record.id, title: record.title, scope: record.scope,
-    count: record.comments.length, savedAt: record.savedAt,
-    source: record.source?.url || '',
-    preview: record.comments.slice(0, 2).map((item) => ({ text: item.text.slice(0, 120), author: item.author?.nickname || '' })),
-  };
+  return { url };
 }
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -256,23 +262,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     sendResponse(fail(new Error('来源不可信')));
     return false;
   }
-  // 内容脚本可以读取设置、报告当前页面的草稿，并在页面菜单里切换设置；
+  // 内容脚本可以读取设置和报告当前页面的草稿；
   // 记录正文、标题、删除和容量操作只能在扩展自有界面中执行。
   // 扩展页面也可能在标签页里打开，所以不能只凭 sender.tab 判断来源。
   const extensionOrigin = chrome.runtime.getURL('');
   const fromExtensionPage = typeof sender.url === 'string' && sender.url.startsWith(extensionOrigin);
   const fromContentScript = !fromExtensionPage;
-  const contentAllowed = new Set(['BCE_GET_SETTINGS', 'BCE_PATCH_SETTINGS', 'BCE_CAPTURE_DRAFT', 'BCE_RECORD_PRESENT']);
+  const contentAllowed = new Set(['BCE_GET_SETTINGS']);
   if (fromContentScript && !contentAllowed.has(type)) {
     sendResponse(fail(new Error('该操作只能在扩展界面中执行')));
     return false;
-  }
-  if (fromContentScript && type === 'BCE_PATCH_SETTINGS') {
-    const tenantKeys = Object.keys(message.patch || {});
-    if (tenantKeys.some((key) => !SETTING_KEYS.includes(key))) {
-      sendResponse(fail(new Error('该设置只能在扩展界面中修改')));
-      return false;
-    }
   }
   const run = async () => {
     switch (type) {
@@ -282,10 +281,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return patchSettings(message.patch);
       case 'BCE_RECORDS_LIST':
         return listRecords();
+      case 'BCE_RECORDS_IMPORT':
+        return importRecords(message.bundle, message.previewOnly === true);
+      case 'BCE_RECORDS_RAW_BACKUP': {
+        const all = await readAll();
+        return Object.fromEntries(Object.entries(all).filter(([key]) => key.startsWith(RECORDS.RECORD_PREFIX)));
+      }
       case 'BCE_RECORD_GET':
         return { record: await readRecord(message.id) };
-      case 'BCE_RECORD_SAVE':
-        return saveRecord(message.record);
+      case 'BCE_RECORD_SAVE': {
+        const { tabId, record } = message;
+        if (!Number.isInteger(tabId) || !record?.id) throw new Error('预览来源缺失');
+        const response = await chrome.tabs.sendMessage(tabId, { type: 'BCE_CAPTURE_DRAFT' })
+          .catch(() => null);
+        const current = response?.ok ? response.payload?.record : null;
+        if (!current || JSON.stringify(current) !== JSON.stringify(record)) {
+          throw new Error('来源预览已关闭或变更，请重新生成');
+        }
+        return saveRecord(current);
+      }
       case 'BCE_RECORD_RENAME':
         return renameRecord(message.id, message.title);
       case 'BCE_RECORD_TAGS':
@@ -295,14 +309,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case 'BCE_RECORDS_DELETE_BROKEN':
         return deleteBrokenRecords();
       case 'BCE_CAPTURE_ACTIVE_DRAFT':
-        return captureActiveDraft(message.tabId);
-      case 'BCE_RECORD_PRESENT': {
-        if (sender.tab?.id == null) throw new Error('页面来源缺失');
-        if (!RECORDS.ID_PATTERN.test(String(message.id || ''))) throw new Error('无效的预览');
-        const url = chrome.runtime.getURL(`extension/tools.html?tab=${sender.tab.id}&draft=${encodeURIComponent(message.id)}`);
-        await chrome.tabs.create({ url });
-        return { url };
-      }
+        return captureActiveDraft(message.tabId, message.summaryOnly === true);
       case 'BCE_DRAFT_READ': {
         const tabId = Number(message.tabId);
         if (!Number.isInteger(tabId)) throw new Error('无效的标签页');
@@ -318,12 +325,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
         return { record };
       }
-      case 'BCE_DRAFT_SUMMARY':
-        return { draft: draftSummary(message.tabId) };
-      case 'BCE_DRAFT_CLEAR':
-        if (message.tabId == null) draft.clear();
-        else draft.delete(message.tabId);
-        return {};
       default:
         throw new Error('未知的请求');
     }

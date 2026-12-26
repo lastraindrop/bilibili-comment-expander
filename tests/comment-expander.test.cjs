@@ -9,7 +9,7 @@ const entry = '  function launch() {';
 assert.ok(source.includes(entry));
 const script = new vm.Script(source.replace(entry, `
   globalThis.api = { state, scan, scheduleScan, maybeDispatchPage, buildReport, registerMenus,
-    queueVisibleThread, queueThreadById, queueThread, trackManualInteraction, retryFailed, syncLocation, validateOptions,
+    queueVisibleThread, queueThread, cancelThreadPages, trackManualInteraction, retryFailed, syncLocation, validateOptions,
     refreshCommentTools, commentContexts, searchTerms, findComments, parseUid, commentAuthors,
     recordScope, makeCommentRecord, saveCommentRecord, listCommentRecords, deleteInvalidRecords, recordExport,
     watchStoredSettings, setEnabled, setOptions, OPTION_RANGES, DEFAULT_OPTIONS, PRESETS };
@@ -121,6 +121,18 @@ function fixture(saved = {}, sharedRecords = new Map(), hooks = {}) {
     domListeners, valueListeners, writes, saved };
 }
 
+test('an exhausted budget skips candidate layout and drops stale failures', () => {
+  const f = fixture();
+  f.api.state.stats.dispatched = f.api.state.options.pageBudget;
+  f.api.state.stats.failed = 1;
+  const row = f.row('idle');
+  let reads = 0;
+  row.getBoundingClientRect = () => { reads++; return { top: 0, bottom: 10 }; };
+  f.api.scan();
+  assert.equal(reads, 0);
+  assert.equal(f.api.state.stats.failed, 0);
+});
+
 test('removing in-flight rows releases their slots without waiting for timeout', async () => {
   const f = fixture();
   f.enableTwoSlots();
@@ -207,6 +219,27 @@ test('navigation waits for the old comment host to leave before dispatching agai
   await f.advance(5600);
   f.api.scan();
   assert.equal(f.calls.length, 2, '超时后仍挂载的旧宿主可以恢复处理');
+});
+
+test('changing host identity does not dispatch a reply row still tied to the old content', async () => {
+  const f = fixture();
+  f.host.getAttribute = () => '1,501';
+  const r = f.row('old');
+  r.oid = '501';
+  f.api.scan();
+  r.finish();
+  await f.advance(500);
+
+  f.location.href = 'https://www.bilibili.com/video/BVother';
+  f.host.getAttribute = () => '1,502';
+  r.button = true;
+  f.api.scan();
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.api.state.stats.dispatched, 0);
+
+  r.oid = '502';
+  f.api.scan();
+  assert.equal(f.calls.length, 2);
 });
 
 test('a still-mounted old host is retired once a new host appears', async () => {
@@ -303,6 +336,7 @@ function readyPager(f, total = 2) {
   const r = f.row('pager');
   r.button = false;
   r.totalPage = total;
+  r.count = total;
   r.showPagination = true;
   return r;
 }
@@ -366,7 +400,7 @@ test('a specific floor can be queued for pagination', async () => {
   const f = fixture();
   const r = readyPager(f, 2);
   r.root = '4242';
-  f.api.queueThreadById('4242');
+  f.api.queueThread(r);
   await f.advance(0);
   assert.equal(f.calls.length, 1);
   assert.equal(f.calls[0].page, 2);
@@ -418,10 +452,25 @@ test('stopping while pagination is in flight does not merge a late response or c
   assert.equal(f.api.state.stats.pagesFailed, 0);
 });
 
+test('cancelling one floor keeps its native pager and never requests the following page', async () => {
+  const f = fixture();
+  const r = readyPager(f, 3);
+  f.api.queueThread(r);
+  await f.advance(0);
+  assert.equal(f.api.cancelThreadPages(r), true);
+  await f.advance(150);
+  assert.equal(f.api.buildReport().queue.inFlight, 0);
+  r.finish(2);
+  await f.advance(1000);
+  assert.deepEqual(f.calls.map(({ page }) => page), [2]);
+  assert.equal(r.showPagination, true);
+});
+
 test('rapidly toggling automatic pagination never lets an old page job commit', async () => {
   const f = fixture({ BCE_ALL_PAGES: true });
   const r = f.row('auto');
   r.totalPage = 2;
+  r.count = 2;
   f.api.registerMenus();
   f.api.scan();
   r.finish();
@@ -470,6 +519,18 @@ test('a repeated page does not merge or hide the native pager', async () => {
   assert.equal(f.api.state.stats.pagesMerged, 0);
   assert.equal(r.showPagination, true);
   assert.equal(r.list.length, 1);
+});
+
+test('novel replies do not hide the native pager when the expected count is unmet', async () => {
+  const f = fixture();
+  const r = readyPager(f, 2);
+  r.count = 3;
+  f.api.queueVisibleThread();
+  await f.advance(0);
+  r.finish(2);
+  await f.advance(150);
+  assert.equal(f.api.state.stats.pagesMerged, 0);
+  assert.equal(r.showPagination, true);
 });
 
 test('a first page with the same reply IDs as the preview is confirmed once', async () => {

@@ -9,7 +9,7 @@
   window.__BCE_MAIN_BRIDGE__ = true;
 
   const CHANNEL = 'BCE_EXT_BRIDGE_V1';
-  const SETTINGS = new Set(['BCE_ENABLED', 'BCE_ALL_PAGES', 'BCE_AUTOSCROLL', 'BCE_OPTIONS', 'BCE_AUTO_SUBMIT']);
+  const SETTINGS = new Set(['BCE_ENABLED', 'BCE_ALL_PAGES', 'BCE_AUTOSCROLL', 'BCE_OPTIONS']);
   const READY_TIMEOUT = 4000; // 存储一直连不上时不再等待
   const GIVE_UP_AFTER = 30000; // 之后不再重试握手
   const tag = '[B站评论展开/扩展]';
@@ -43,9 +43,7 @@
   window.BCE_storageReady = new Promise((resolve) => { resolveReady = resolve; });
   // 共享脚本在初始化时填入：当前「记录…」的预览、打开搜索和打开评论工具。
   // 页面可能预先放同名对象，必须由桥接创建全新对象，不能读取页面提供的属性。
-  window.BCE_EXTENSION = { version: 1, preview: null, openSearch: null, openTools: null };
-  // 用户点击「在扩展中确认保存」后才把预览交给扩展；页面本身不会写入记录库。
-  window.BCE_EXTENSION.openSave = () => request('record:present', { id: window.BCE_EXTENSION.preview?.id || null });
+  window.BCE_EXTENSION = { version: 1, preview: null };
 
   const post = (message) => window.postMessage({ channel: CHANNEL, nonce, ...message }, location.origin);
 
@@ -123,12 +121,6 @@
         entry.run();
       } else if (type === 'draft:capture') {
         result = { record: window.BCE_EXTENSION.preview || null };
-      } else if (type === 'ui:search') {
-        if (typeof window.BCE_EXTENSION.openSearch !== 'function') throw new Error('搜索面板未就绪');
-        window.BCE_EXTENSION.openSearch(String(payload.query || ''));
-      } else if (type === 'ui:tools') {
-        if (typeof window.BCE_EXTENSION.openTools !== 'function') throw new Error('评论工具未就绪');
-        window.BCE_EXTENSION.openTools();
       } else {
         throw new Error('unknown request');
       }
@@ -183,18 +175,6 @@
   window.GM_getValue = (key, fallback) => {
     if (!own(key)) return fallback;
     return ready && values.has(key) ? values.get(key) : fallback;
-  };
-
-  window.GM_setValue = (key, value) => {
-    if (value === undefined) return Promise.resolve();
-    if (!own(key)) return Promise.reject(new Error('forbidden key'));
-    const previous = values.get(key);
-    if (ready) store(key, value, false);
-    return request('settings:set', { key, value }).catch((error) => {
-      // 写入失败时回到最后一个已确认值，并让页面重新应用它。
-      if (ready) store(key, previous, true);
-      throw error;
-    });
   };
 
   // 扩展模式不提供记录库的列举、删除和剪贴板能力。共享脚本据此把「保存到本地记录」

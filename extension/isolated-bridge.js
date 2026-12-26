@@ -8,9 +8,10 @@
 
   const CHANNEL = 'BCE_EXT_BRIDGE_V1';
   const PREFIX = 'BCE_';
-  const SETTINGS = new Set(['BCE_ENABLED', 'BCE_ALL_PAGES', 'BCE_AUTOSCROLL', 'BCE_OPTIONS', 'BCE_AUTO_SUBMIT']);
+  const SETTINGS = new Set(['BCE_ENABLED', 'BCE_ALL_PAGES', 'BCE_AUTOSCROLL', 'BCE_OPTIONS']);
   const pending = new Map(); // 转发给页面世界的请求
   let seq = 0;
+  let settingsRead = 0;
   let nonce = ''; // 从页面世界的首个请求里记住，之后的事件和回复都带上它
 
   const post = (message) => window.postMessage({ channel: CHANNEL, ...message }, location.origin);
@@ -29,15 +30,6 @@
     switch (type) {
       case 'hello':
         return { values: await settings() };
-      case 'settings:get':
-        return { values: await settings() };
-      case 'settings:set': {
-        if (!SETTINGS.has(payload.key)) throw new Error('forbidden key');
-        const response = await chrome.runtime.sendMessage({ type: 'BCE_PATCH_SETTINGS', patch: { [payload.key]: payload.value } });
-        if (!response?.ok) throw new Error(response?.error || '无法保存设置');
-        // 页面世界用 settings:changed 事件接收生效值；这里只确认写入已经完成。
-        return {};
-      }
       case 'menus:list':
         return pageRequest('menus:list');
       case 'menus:run': {
@@ -47,19 +39,6 @@
       case 'draft:capture':
         // 读取页面当前打开的预览。页面只返回这份结构化的草稿，不接触持久存储。
         return pageRequest('draft:capture');
-      case 'ui:search': {
-        if (typeof payload.query !== 'string') throw new Error('无效的搜索词');
-        return pageRequest('ui:search', { query: payload.query.slice(0, 300) });
-      }
-      case 'ui:tools':
-        return pageRequest('ui:tools');
-      case 'record:present': {
-        // 页面已打开「记录…」预览，请求打开扩展工作台确认保存。
-        if (typeof payload.id !== 'string') throw new Error('无效的预览');
-        const response = await chrome.runtime.sendMessage({ type: 'BCE_RECORD_PRESENT', id: payload.id });
-        if (!response?.ok) throw new Error(response?.error || '无法打开扩展工作台');
-        return { url: response.payload?.url || '' };
-      }
       default:
         throw new Error('unknown request');
     }
@@ -88,12 +67,18 @@
     const data = event.data;
     if (!data || data.channel !== CHANNEL) return;
     if (data.kind === 'req' && Number.isInteger(data.id)) {
-      if (typeof data.nonce === 'string' && data.nonce.length >= 8) nonce = data.nonce;
+      if (!nonce && data.type === 'hello' && typeof data.nonce === 'string' && data.nonce.length >= 8) {
+        nonce = data.nonce;
+      }
+      if (!nonce || data.nonce !== nonce) {
+        post({ kind: 'res', nonce: data.nonce, id: data.id, ok: false, error: 'invalid session' });
+        return;
+      }
       handle(data.type, data.payload).then(
         (payload) => post({ kind: 'res', nonce: data.nonce, id: data.id, ok: true, payload }),
         (e) => post({ kind: 'res', nonce: data.nonce, id: data.id, ok: false, error: e.message }),
       );
-    } else if (data.kind === 'res' && typeof data.id === 'string' && pending.has(data.id)) {
+    } else if (data.kind === 'res' && data.nonce === nonce && typeof data.id === 'string' && pending.has(data.id)) {
       const entry = pending.get(data.id);
       pending.delete(data.id);
       clearTimeout(entry.timer);
@@ -115,8 +100,11 @@
   // 设置变化只推送给页面世界一份经过裁剪的快照，不广播记录目录或正文。
   async function pushSettings() {
     if (!nonce) return;
+    const revision = ++settingsRead;
     try {
       const values = await settings();
+      if (revision !== settingsRead) return;
+      for (const key of SETTINGS) if (!Object.hasOwn(values, key)) values[key] = null;
       post({ kind: 'event', nonce, type: 'settings:changed', payload: { values } });
     } catch {
       // 页面仍保留上一次的设置；网络或 worker 暂时不可达时不让页面自行改写存储。
@@ -126,8 +114,7 @@
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (sender.id !== chrome.runtime.id) return false;
     if (message?.type === 'BCE_SETTINGS_CHANGED') {
-      // 广播已带本次变更值；只有存储事件回退路径才需要再取完整快照。
-      post({ kind: 'event', nonce, type: 'settings:changed', payload: { values: message.values || {} } });
+      void pushSettings();
       return false;
     }
     const type = message?.type;

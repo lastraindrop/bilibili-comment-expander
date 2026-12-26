@@ -99,7 +99,10 @@ function chip(menu, spec) {
   button.type = 'button';
   button.append(icon(spec.icon), node('span', null, spec.label));
   if (spec.active) button.setAttribute('aria-pressed', String(!!spec.active(menu.title)));
-  button.addEventListener('click', () => void runCommand(menu.menuId, !!spec.closes));
+  button.addEventListener('click', () => {
+    if (spec.opensOptions) void chrome.runtime.openOptionsPage();
+    else void runCommand(menu.menuId, !!spec.closes);
+  });
   return button;
 }
 
@@ -202,10 +205,11 @@ async function loadDraftHint() {
   panel.hidden = true;
   if (!tab) return;
   try {
-    const response = await chrome.runtime.sendMessage({ type: 'BCE_CAPTURE_ACTIVE_DRAFT', tabId: tab.id });
-    if (!response?.ok || !response.payload?.record) return;
+    const response = await chrome.runtime.sendMessage({ type: 'BCE_CAPTURE_ACTIVE_DRAFT', tabId: tab.id, summaryOnly: true });
+    if (!response?.ok || !response.payload?.summary) return;
     panel.hidden = false;
-    $('draft-title').textContent = `当前预览：${response.payload.record.title || '未命名记录'}（${response.payload.record.comments.length} 条）`;
+    const { title, count } = response.payload.summary;
+    $('draft-title').textContent = `当前预览：${title || '未命名记录'}（${count} 条）`;
   } catch {
     // 没有预览或页面不支持时保持隐藏
   }

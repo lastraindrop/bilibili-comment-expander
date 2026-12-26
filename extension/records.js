@@ -46,7 +46,8 @@
 
   // 只接受正文、结构符合 schemaVersion 1 的记录；作者昵称允许为空字符串。
   function validRecord(value, id) {
-    return !!value && value.schemaVersion === 1 && value.id === id && typeof value.title === 'string'
+    return typeof id === 'string' && ID_PATTERN.test(id)
+      && !!value && value.schemaVersion === 1 && value.id === id && typeof value.title === 'string'
       && SCOPES.includes(value.scope) && typeof value.savedAt === 'string' && Number.isFinite(Date.parse(value.savedAt))
       && Array.isArray(value.comments) && value.comments.length > 0
       && value.comments.every((item) => item && typeof item.text === 'string'
